@@ -1,0 +1,756 @@
+{
+  "name": "H03 - Reserva Google Calendar de prueba",
+  "nodes": [
+    {
+      "id": "Ejecutar reserva de prueba",
+      "name": "Ejecutar reserva de prueba",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "Elegir reserva",
+      "name": "Elegir reserva",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        280,
+        0
+      ],
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "{\n  \"request\": {\n    \"requestId\": \"h03-prueba-20261214-01\",\n    \"businessId\": \"barberia-demo\",\n    \"date\": \"2026-12-14\",\n    \"serviceId\": \"corte\",\n    \"professionalId\": \"prof-01\",\n    \"start\": \"2026-12-14T15:00:00-03:00\"\n  },\n  \"allowTestWrite\": false,\n  \"exclusiveTestWindow\": false\n}",
+        "options": {}
+      }
+    },
+    {
+      "id": "Preparar reserva",
+      "name": "Preparar reserva",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const availability = (function createAvailability() {\n  const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];\n  const minuteMs = 60000;\n  function check(condition, message) {\n    if (!condition) throw new Error(message);\n  }\n  function id(value) { return typeof value === 'string' && value.trim().length > 0; }\n  function dateValue(value) {\n    check(typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}$/.test(value), 'Fecha inválida');\n    const time = Date.parse(value + 'T00:00:00Z');\n    check(Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value, 'Fecha inválida');\n    return time;\n  }\n  function minute(value) {\n    check(typeof value === 'string' && /^(?:[01]\\d|2[0-3]):[0-5]\\d$/.test(value), 'Hora inválida (HH:mm)');\n    return Number(value.slice(0, 2)) * 60 + Number(value.slice(3));\n  }\n  function range(value) {\n    check(value && typeof value === 'object', 'Franja inválida');\n    const start = minute(value.start), end = minute(value.end);\n    check(end > start, 'La franja debe terminar después de comenzar, en el mismo día');\n    return { start, end };\n  }\n  function schedule(value) {\n    check(value && typeof value === 'object' && !Array.isArray(value), 'Falta jornada');\n    const out = {};\n    for (const [day, ranges] of Object.entries(value)) {\n      check(days.includes(day) && Array.isArray(ranges), 'Jornada inválida');\n      out[day] = ranges.map(range).sort((a, b) => a.start - b.start);\n      out[day].forEach((r, i, all) => check(i === 0 || all[i - 1].end <= r.start, 'Jornadas superpuestas'));\n    }\n    return out;\n  }\n  function unique(items, key) {\n    check(items.every(x => x && id(x[key])) && new Set(items.map(x => x[key])).size === items.length,\n      'Identificadores inválidos o repetidos: ' + key);\n  }\n  // Resolve wall-clock time with IANA rules. Refuse ambiguous/nonexistent local times.\n  function clock(timezone) {\n    let formatter;\n    try {\n      formatter = new Intl.DateTimeFormat('en-CA', {\n        timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',\n        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'\n      });\n    } catch { throw new Error('Zona horaria inválida'); }\n    function wall(ms) {\n      const p = Object.fromEntries(formatter.formatToParts(new Date(ms)).map(x => [x.type, x.value]));\n      return Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}Z`);\n    }\n    const cache = new Map();\n    function resolve(date, minutes) {\n      const target = dateValue(date) + minutes * minuteMs;\n      if (cache.has(target)) return cache.get(target);\n      const offsets = new Set([-36, -12, 0, 12, 36].map(hours => {\n        const sample = target + hours * 3600000;\n        return wall(sample) - sample;\n      }));\n      const matches = [...offsets].map(offset => target - offset).filter(ms => wall(ms) === target);\n      check(matches.length === 1, 'Hora local ambigua o inexistente; no se ofrece disponibilidad');\n      cache.set(target, matches[0]);\n      return matches[0];\n    }\n    function iso(ms) {\n      const local = wall(ms), offsetMinutes = Math.round((local - ms) / minuteMs);\n      const abs = Math.abs(offsetMinutes);\n      const offset = (offsetMinutes < 0 ? '-' : '+') + String(Math.floor(abs / 60)).padStart(2, '0') + ':' + String(abs % 60).padStart(2, '0');\n      return new Date(local).toISOString().slice(0, 19) + offset;\n    }\n    return { resolve, iso };\n  }\n  function timestamp(value) {\n    check(typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d{1,3})?(?:Z|[+-](?:0\\d|1[0-4]):[0-5]\\d)$/.test(value), 'Timestamp inválido o sin zona');\n    dateValue(value.slice(0, 10));\n    const ms = Date.parse(value);\n    check(Number.isFinite(ms), 'Timestamp inválido');\n    return ms;\n  }\n  function prepare(config, query) {\n    check(config && query && typeof query === 'object', 'Falta configuración o consulta');\n    check(id(config.id) && query.businessId === config.id, 'Negocio desconocido');\n    const day = days[new Date(dateValue(query.date)).getUTCDay()];\n    check(id(config.timezone), 'Falta zona horaria');\n    const tz = clock(config.timezone);\n    check(Number.isInteger(config.slotStepMinutes) && config.slotStepMinutes > 0 && config.slotStepMinutes <= 1440, 'Paso de candidatos inválido');\n    check(Array.isArray(config.services) && config.services.length > 0, 'Faltan servicios');\n    unique(config.services, 'id');\n    config.services.forEach(s => check(Number.isInteger(s.durationMinutes) && s.durationMinutes > 0 && s.durationMinutes <= 1440, 'Duración inválida'));\n    const service = config.services.find(s => s.id === query.serviceId);\n    check(service, 'Servicio desconocido');\n    check(Array.isArray(config.professionals) && config.professionals.length > 0, 'Faltan profesionales');\n    unique(config.professionals, 'id');\n    unique(config.professionals, 'calendarRef');\n    const opening = schedule(config.openingHours)[day] || [];\n    const requested = query.timeWindow == null ? { start: 0, end: 1440 } : range(query.timeWindow);\n    const professionals = config.professionals.map(p => {\n      check(Array.isArray(p.serviceIds) && p.serviceIds.every(s => config.services.some(v => v.id === s)), 'Servicios del profesional inválidos');\n      const working = schedule(p.workingHours)[day] || [];\n      return { ...p, working };\n    });\n    if (query.professionalId != null) {\n      check(id(query.professionalId) && professionals.some(p => p.id === query.professionalId && p.serviceIds.includes(service.id)), 'Profesional desconocido o no habilitado');\n    }\n    const selected = professionals.filter(p => p.serviceIds.includes(service.id) && (query.professionalId == null || p.id === query.professionalId));\n    const preparedProfessionals = selected.map(p => {\n      const windows = [];\n      for (const local of opening) for (const work of p.working) {\n        const start = Math.max(local.start, work.start, requested.start);\n        const end = Math.min(local.end, work.end, requested.end);\n        if (start < end) windows.push({ start, end, anchor: local.start });\n      }\n      return { id: p.id, name: p.name, calendarRef: p.calendarRef, windows };\n    });\n    return {\n      businessId: config.id, date: query.date, serviceId: service.id, timezone: config.timezone,\n      durationMinutes: service.durationMinutes, slotStepMinutes: config.slotStepMinutes,\n      timeMin: tz.iso(tz.resolve(query.date, 0)), timeMax: tz.iso(tz.resolve(query.date, 1440)),\n      professionals: preparedProfessionals\n    };\n  }\n  function normalize(prepared, response) {\n    let coverageOk = false;\n    try {\n      coverageOk = timestamp(response.timeMin) <= timestamp(prepared.timeMin) && timestamp(response.timeMax) >= timestamp(prepared.timeMax);\n    } catch { /* A missing/unverified response is never free. */ }\n    return prepared.professionals.map(p => {\n      const result = { professionalId: p.id, status: 'error', code: 'invalid_coverage', busy: [] };\n      if (!coverageOk) return result;\n      const calendar = response?.calendars?.[p.calendarRef];\n      if (!calendar) return { ...result, code: 'missing_calendar' };\n      if (calendar.status !== 'ok' || (calendar.errors != null && (!Array.isArray(calendar.errors) || calendar.errors.length > 0))) {\n        return { ...result, code: 'calendar_error' };\n      }\n      try {\n        check(Array.isArray(calendar.busy), 'Faltan bloques');\n        const busy = calendar.busy.map(b => {\n          const start = timestamp(b.start), end = timestamp(b.end);\n          check(start < end, 'Bloque inválido');\n          return { start, end };\n        });\n        return { professionalId: p.id, status: 'ok', busy };\n      } catch { return { ...result, code: 'invalid_busy' }; }\n    });\n  }\n  function calculate(prepared, calendars) {\n    const tz = clock(prepared.timezone), slots = [], errors = [];\n    for (const p of prepared.professionals) {\n      const calendar = calendars.find(c => c.professionalId === p.id);\n      if (!calendar || calendar.status !== 'ok') {\n        errors.push({ professionalId: p.id, code: calendar?.code || 'missing_calendar' });\n        continue;\n      }\n      const seen = new Set();\n      for (const w of p.windows) {\n        // Grid anchored at each business opening, independent of the query's start.\n        const first = w.anchor + Math.ceil((w.start - w.anchor) / prepared.slotStepMinutes) * prepared.slotStepMinutes;\n        for (let m = first; m + prepared.durationMinutes <= w.end; m += prepared.slotStepMinutes) {\n          const start = tz.resolve(prepared.date, m), end = start + prepared.durationMinutes * minuteMs;\n          const wallEnd = tz.resolve(prepared.date, m + prepared.durationMinutes);\n          check(end === wallEnd, 'Cambio de zona dentro del turno; disponibilidad no verificable');\n          if (!seen.has(start) && !calendar.busy.some(b => start < b.end && end > b.start)) {\n            slots.push({ professionalId: p.id, start: tz.iso(start), end: tz.iso(end) });\n            seen.add(start);\n          }\n        }\n      }\n    }\n    slots.sort((a, b) => Date.parse(a.start) - Date.parse(b.start) || a.professionalId.localeCompare(b.professionalId));\n    return {\n      businessId: prepared.businessId, date: prepared.date, serviceId: prepared.serviceId, timezone: prepared.timezone,\n      status: errors.length === 0 ? 'complete' : errors.length === prepared.professionals.length ? 'unverifiable' : 'partial',\n      slots, errors\n    };\n  }\n  function run(config, query, response) {\n    const prepared = prepare(config, query);\n    return calculate(prepared, normalize(prepared, response));\n  }\n  return { prepare, normalize, calculate, run };\n})();\nconst prepareBookingInput = function prepareBookingInput(availability, config, request) {\n  if (!request || typeof request.requestId !== 'string' || !request.requestId.trim() ||\n      typeof request.professionalId !== 'string' || !request.professionalId.trim()) throw new Error('Solicitud inválida');\n  const prepared = availability.prepare(config, request);\n  const lead = config.booking?.minimumNoticeMinutes;\n  if (!Number.isInteger(lead) || lead < 0) throw new Error('Anticipación mínima inválida');\n  if (typeof request.start !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):[0-5]\\d:00(?:Z|[+-](?:0\\d|1[0-4]):[0-5]\\d)$/.test(request.start) ||\n      !Number.isFinite(Date.parse(request.start)) || new Date(request.start.slice(0, 10) + 'T00:00:00Z').toISOString().slice(0, 10) !== request.start.slice(0, 10)) throw new Error('Inicio inválido');\n  const selected = prepared.professionals[0];\n  const empty = { timeMin: prepared.timeMin, timeMax: prepared.timeMax,\n    calendars: { [selected.calendarRef]: { status: 'ok', busy: [] } } };\n  const possible = availability.calculate(prepared, availability.normalize(prepared, empty)).slots;\n  const slot = possible.find(s => Date.parse(s.start) === Date.parse(request.start));\n  if (!slot) throw new Error('Horario fuera de jornada, fecha o grilla');\n  const key = JSON.stringify([config.id, request.requestId]);\n  const identity = JSON.stringify([config.id, request.serviceId, slot.professionalId, slot.start, slot.end]);\n  const event = { ...slot, businessId: config.id, serviceId: request.serviceId, requestKey: key };\n  return { prepared, lead, slot, key, identity, event };\n};\nconst adapt = function adaptGoogleFreeBusy(httpResponse, prepared) {\n  if (!httpResponse || httpResponse.statusCode !== 200) return null;\n  const body = httpResponse.body;\n  if (!body || body.kind !== 'calendar#freeBusy' || !body.calendars || typeof body.calendars !== 'object' || Array.isArray(body.calendars)) return null;\n  const calendars = {};\n  for (const professional of prepared.professionals) {\n    const entry = body.calendars[professional.calendarRef];\n    if (!entry) continue;\n    const hasErrors = entry.errors != null && (!Array.isArray(entry.errors) || entry.errors.length > 0);\n    calendars[professional.calendarRef] = hasErrors\n      ? { status: 'error' }\n      : { status: 'ok', busy: entry.busy };\n  }\n  return { timeMin: body.timeMin, timeMax: body.timeMax, calendars };\n};\nconst google = (function createGoogleBooking() {\n  function eventBody(context, eventId) {\n    return { id: eventId, summary: 'PRUEBA H03 - Reserva ficticia', status: 'confirmed', transparency: 'opaque',\n      start: { dateTime: context.slot.start, timeZone: context.prepared.timezone },\n      end: { dateTime: context.slot.end, timeZone: context.prepared.timezone },\n      reminders: { useDefault: false },\n      extendedProperties: { private: { pilot: 'h03', operationId: eventId, businessId: context.event.businessId,\n        professionalId: context.slot.professionalId, serviceId: context.event.serviceId } } };\n  }\n  function availabilityDecision(availability, adapt, context, http, now) {\n    const result = availability.calculate(context.prepared, availability.normalize(context.prepared, adapt(http, context.prepared)));\n    if (result.status !== 'complete') return { canCreate: false, result: { status: 'unverifiable', code: 'calendar_unavailable' } };\n    const current = Date.parse(now);\n    if (!Number.isFinite(current)) throw new Error('Reloj inválido');\n    if (Date.parse(context.slot.start) <= current || Date.parse(context.slot.start) < current + context.lead * 60000) {\n      return { canCreate: false, result: { status: 'rejected', code: 'minimum_notice' } };\n    }\n    if (!result.slots.some(s => s.start === context.slot.start)) return { canCreate: false, result: { status: 'unavailable', code: 'slot_occupied' } };\n    return { canCreate: true };\n  }\n  function reconcile(context, eventId, getResponse, listResponse) {\n    const pending = code => ({ status: 'pending', code });\n    const event = getResponse?.body;\n    if (getResponse?.statusCode !== 200 || !event) return pending('event_unverified');\n    const privateData = event.extendedProperties?.private;\n    if (event.kind !== 'calendar#event' || event.id !== eventId || event.status !== 'confirmed' || event.transparency === 'transparent' ||\n        Date.parse(event.start?.dateTime) !== Date.parse(context.slot.start) || Date.parse(event.end?.dateTime) !== Date.parse(context.slot.end) ||\n        privateData?.pilot !== 'h03' || privateData?.operationId !== eventId || privateData?.businessId !== context.event.businessId ||\n        privateData?.professionalId !== context.slot.professionalId || privateData?.serviceId !== context.event.serviceId) return pending('event_mismatch');\n    const list = listResponse?.body;\n    // A partial page cannot certify absence of other appointments.\n    if (listResponse?.statusCode !== 200 || list?.kind !== 'calendar#events' || !Array.isArray(list.items) || list.nextPageToken) return pending('conflicts_unverified');\n    let foundOwn = false;\n    for (const item of list.items) {\n      if (!item || typeof item.id !== 'string' || !item.id) return pending('invalid_event_list');\n      if (item.id === eventId) {\n        if (item.status !== 'confirmed' || item.transparency === 'transparent' ||\n            Date.parse(item.start?.dateTime) !== Date.parse(context.slot.start) || Date.parse(item.end?.dateTime) !== Date.parse(context.slot.end)) return pending('event_changed');\n        foundOwn = true; continue;\n      }\n      if (item.status === 'cancelled' || item.transparency === 'transparent') continue;\n      // All-day or malformed events returned in the requested window are conservative conflicts.\n      const start = Date.parse(item.start?.dateTime), end = Date.parse(item.end?.dateTime);\n      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start ||\n          start < Date.parse(context.slot.end) && end > Date.parse(context.slot.start)) {\n        return { status: 'conflict', code: 'manual_review_required', eventId };\n      }\n    }\n    if (!foundOwn) return pending('event_not_in_list');\n    return { status: 'confirmed', event: { id: eventId, ...context.slot } };\n  }\n  return { eventBody, availabilityDecision, reconcile };\n})();\nconst config = {\"id\":\"barberia-demo\",\"timezone\":\"America/Argentina/Cordoba\",\"slotStepMinutes\":30,\"openingHours\":{\"monday\":[{\"start\":\"15:00\",\"end\":\"18:00\"}]},\"services\":[{\"id\":\"corte\",\"name\":\"Corte\",\"durationMinutes\":30}],\"professionals\":[{\"id\":\"prof-01\",\"name\":\"Nico\",\"calendarRef\":\"cal-demo-01\",\"serviceIds\":[\"corte\"],\"workingHours\":{\"monday\":[{\"start\":\"15:00\",\"end\":\"18:00\"}]}},{\"id\":\"prof-02\",\"name\":\"Juan\",\"calendarRef\":\"cal-demo-02\",\"serviceIds\":[\"corte\"],\"workingHours\":{\"monday\":[{\"start\":\"15:00\",\"end\":\"18:00\"}]}}],\"booking\":{\"minimumNoticeMinutes\":30}};\nif ($input.all().length !== 1) throw new Error('Una solicitud por ejecución');\nconst input = $input.first().json;\nif (input.allowTestWrite !== true || input.exclusiveTestWindow !== true) throw new Error('Falta autorización de prueba y ventana exclusiva sin ediciones manuales');\nconst context = prepareBookingInput(availability, config, input.request);\ncontext.calendarRef = context.prepared.professionals[0].calendarRef;\ncontext.owner = String($execution.id);\ncontext.requestId = input.request.requestId;\nreturn [{json: context}];"
+      }
+    },
+    {
+      "id": "Reclamar solicitud",
+      "name": "Reclamar solicitud",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        840,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT barberia_booking.claim($1::jsonb,$2::text) AS claim",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json), $json.owner] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "SELECT_POSTGRES_CREDENTIAL",
+          "name": "H03 - Operaciones de reservas"
+        }
+      }
+    },
+    {
+      "id": "Solicitud nueva",
+      "name": "Solicitud nueva",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1120,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Solicitud nueva-condition",
+              "leftValue": "={{ $json.claim.decision === 'new' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "Recuperar solicitud",
+      "name": "Recuperar solicitud",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1400,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Recuperar solicitud-condition",
+              "leftValue": "={{ $json.claim.decision === 'recover' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "Devolver rechazo operativo",
+      "name": "Devolver rechazo operativo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        280
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{json: {result: $input.first().json.claim.result}}];"
+      }
+    },
+    {
+      "id": "Revalidar Google",
+      "name": "Revalidar Google",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        280,
+        280
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://www.googleapis.com/calendar/v3/freeBusy",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleCalendarOAuth2Api",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ {timeMin: $('Preparar reserva').first().json.prepared.timeMin, timeMax: $('Preparar reserva').first().json.prepared.timeMax, timeZone: $('Preparar reserva').first().json.prepared.timezone, items: [{id: $('Preparar reserva').first().json.calendarRef}]} }}"
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "SELECT_GOOGLE_CREDENTIAL",
+          "name": "Google Calendar - seleccionar credencial"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": false
+    },
+    {
+      "id": "Evaluar disponibilidad",
+      "name": "Evaluar disponibilidad",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        280
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const availability = (function createAvailability() {\n  const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];\n  const minuteMs = 60000;\n  function check(condition, message) {\n    if (!condition) throw new Error(message);\n  }\n  function id(value) { return typeof value === 'string' && value.trim().length > 0; }\n  function dateValue(value) {\n    check(typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}$/.test(value), 'Fecha inválida');\n    const time = Date.parse(value + 'T00:00:00Z');\n    check(Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value, 'Fecha inválida');\n    return time;\n  }\n  function minute(value) {\n    check(typeof value === 'string' && /^(?:[01]\\d|2[0-3]):[0-5]\\d$/.test(value), 'Hora inválida (HH:mm)');\n    return Number(value.slice(0, 2)) * 60 + Number(value.slice(3));\n  }\n  function range(value) {\n    check(value && typeof value === 'object', 'Franja inválida');\n    const start = minute(value.start), end = minute(value.end);\n    check(end > start, 'La franja debe terminar después de comenzar, en el mismo día');\n    return { start, end };\n  }\n  function schedule(value) {\n    check(value && typeof value === 'object' && !Array.isArray(value), 'Falta jornada');\n    const out = {};\n    for (const [day, ranges] of Object.entries(value)) {\n      check(days.includes(day) && Array.isArray(ranges), 'Jornada inválida');\n      out[day] = ranges.map(range).sort((a, b) => a.start - b.start);\n      out[day].forEach((r, i, all) => check(i === 0 || all[i - 1].end <= r.start, 'Jornadas superpuestas'));\n    }\n    return out;\n  }\n  function unique(items, key) {\n    check(items.every(x => x && id(x[key])) && new Set(items.map(x => x[key])).size === items.length,\n      'Identificadores inválidos o repetidos: ' + key);\n  }\n  // Resolve wall-clock time with IANA rules. Refuse ambiguous/nonexistent local times.\n  function clock(timezone) {\n    let formatter;\n    try {\n      formatter = new Intl.DateTimeFormat('en-CA', {\n        timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',\n        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'\n      });\n    } catch { throw new Error('Zona horaria inválida'); }\n    function wall(ms) {\n      const p = Object.fromEntries(formatter.formatToParts(new Date(ms)).map(x => [x.type, x.value]));\n      return Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}Z`);\n    }\n    const cache = new Map();\n    function resolve(date, minutes) {\n      const target = dateValue(date) + minutes * minuteMs;\n      if (cache.has(target)) return cache.get(target);\n      const offsets = new Set([-36, -12, 0, 12, 36].map(hours => {\n        const sample = target + hours * 3600000;\n        return wall(sample) - sample;\n      }));\n      const matches = [...offsets].map(offset => target - offset).filter(ms => wall(ms) === target);\n      check(matches.length === 1, 'Hora local ambigua o inexistente; no se ofrece disponibilidad');\n      cache.set(target, matches[0]);\n      return matches[0];\n    }\n    function iso(ms) {\n      const local = wall(ms), offsetMinutes = Math.round((local - ms) / minuteMs);\n      const abs = Math.abs(offsetMinutes);\n      const offset = (offsetMinutes < 0 ? '-' : '+') + String(Math.floor(abs / 60)).padStart(2, '0') + ':' + String(abs % 60).padStart(2, '0');\n      return new Date(local).toISOString().slice(0, 19) + offset;\n    }\n    return { resolve, iso };\n  }\n  function timestamp(value) {\n    check(typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d{1,3})?(?:Z|[+-](?:0\\d|1[0-4]):[0-5]\\d)$/.test(value), 'Timestamp inválido o sin zona');\n    dateValue(value.slice(0, 10));\n    const ms = Date.parse(value);\n    check(Number.isFinite(ms), 'Timestamp inválido');\n    return ms;\n  }\n  function prepare(config, query) {\n    check(config && query && typeof query === 'object', 'Falta configuración o consulta');\n    check(id(config.id) && query.businessId === config.id, 'Negocio desconocido');\n    const day = days[new Date(dateValue(query.date)).getUTCDay()];\n    check(id(config.timezone), 'Falta zona horaria');\n    const tz = clock(config.timezone);\n    check(Number.isInteger(config.slotStepMinutes) && config.slotStepMinutes > 0 && config.slotStepMinutes <= 1440, 'Paso de candidatos inválido');\n    check(Array.isArray(config.services) && config.services.length > 0, 'Faltan servicios');\n    unique(config.services, 'id');\n    config.services.forEach(s => check(Number.isInteger(s.durationMinutes) && s.durationMinutes > 0 && s.durationMinutes <= 1440, 'Duración inválida'));\n    const service = config.services.find(s => s.id === query.serviceId);\n    check(service, 'Servicio desconocido');\n    check(Array.isArray(config.professionals) && config.professionals.length > 0, 'Faltan profesionales');\n    unique(config.professionals, 'id');\n    unique(config.professionals, 'calendarRef');\n    const opening = schedule(config.openingHours)[day] || [];\n    const requested = query.timeWindow == null ? { start: 0, end: 1440 } : range(query.timeWindow);\n    const professionals = config.professionals.map(p => {\n      check(Array.isArray(p.serviceIds) && p.serviceIds.every(s => config.services.some(v => v.id === s)), 'Servicios del profesional inválidos');\n      const working = schedule(p.workingHours)[day] || [];\n      return { ...p, working };\n    });\n    if (query.professionalId != null) {\n      check(id(query.professionalId) && professionals.some(p => p.id === query.professionalId && p.serviceIds.includes(service.id)), 'Profesional desconocido o no habilitado');\n    }\n    const selected = professionals.filter(p => p.serviceIds.includes(service.id) && (query.professionalId == null || p.id === query.professionalId));\n    const preparedProfessionals = selected.map(p => {\n      const windows = [];\n      for (const local of opening) for (const work of p.working) {\n        const start = Math.max(local.start, work.start, requested.start);\n        const end = Math.min(local.end, work.end, requested.end);\n        if (start < end) windows.push({ start, end, anchor: local.start });\n      }\n      return { id: p.id, name: p.name, calendarRef: p.calendarRef, windows };\n    });\n    return {\n      businessId: config.id, date: query.date, serviceId: service.id, timezone: config.timezone,\n      durationMinutes: service.durationMinutes, slotStepMinutes: config.slotStepMinutes,\n      timeMin: tz.iso(tz.resolve(query.date, 0)), timeMax: tz.iso(tz.resolve(query.date, 1440)),\n      professionals: preparedProfessionals\n    };\n  }\n  function normalize(prepared, response) {\n    let coverageOk = false;\n    try {\n      coverageOk = timestamp(response.timeMin) <= timestamp(prepared.timeMin) && timestamp(response.timeMax) >= timestamp(prepared.timeMax);\n    } catch { /* A missing/unverified response is never free. */ }\n    return prepared.professionals.map(p => {\n      const result = { professionalId: p.id, status: 'error', code: 'invalid_coverage', busy: [] };\n      if (!coverageOk) return result;\n      const calendar = response?.calendars?.[p.calendarRef];\n      if (!calendar) return { ...result, code: 'missing_calendar' };\n      if (calendar.status !== 'ok' || (calendar.errors != null && (!Array.isArray(calendar.errors) || calendar.errors.length > 0))) {\n        return { ...result, code: 'calendar_error' };\n      }\n      try {\n        check(Array.isArray(calendar.busy), 'Faltan bloques');\n        const busy = calendar.busy.map(b => {\n          const start = timestamp(b.start), end = timestamp(b.end);\n          check(start < end, 'Bloque inválido');\n          return { start, end };\n        });\n        return { professionalId: p.id, status: 'ok', busy };\n      } catch { return { ...result, code: 'invalid_busy' }; }\n    });\n  }\n  function calculate(prepared, calendars) {\n    const tz = clock(prepared.timezone), slots = [], errors = [];\n    for (const p of prepared.professionals) {\n      const calendar = calendars.find(c => c.professionalId === p.id);\n      if (!calendar || calendar.status !== 'ok') {\n        errors.push({ professionalId: p.id, code: calendar?.code || 'missing_calendar' });\n        continue;\n      }\n      const seen = new Set();\n      for (const w of p.windows) {\n        // Grid anchored at each business opening, independent of the query's start.\n        const first = w.anchor + Math.ceil((w.start - w.anchor) / prepared.slotStepMinutes) * prepared.slotStepMinutes;\n        for (let m = first; m + prepared.durationMinutes <= w.end; m += prepared.slotStepMinutes) {\n          const start = tz.resolve(prepared.date, m), end = start + prepared.durationMinutes * minuteMs;\n          const wallEnd = tz.resolve(prepared.date, m + prepared.durationMinutes);\n          check(end === wallEnd, 'Cambio de zona dentro del turno; disponibilidad no verificable');\n          if (!seen.has(start) && !calendar.busy.some(b => start < b.end && end > b.start)) {\n            slots.push({ professionalId: p.id, start: tz.iso(start), end: tz.iso(end) });\n            seen.add(start);\n          }\n        }\n      }\n    }\n    slots.sort((a, b) => Date.parse(a.start) - Date.parse(b.start) || a.professionalId.localeCompare(b.professionalId));\n    return {\n      businessId: prepared.businessId, date: prepared.date, serviceId: prepared.serviceId, timezone: prepared.timezone,\n      status: errors.length === 0 ? 'complete' : errors.length === prepared.professionals.length ? 'unverifiable' : 'partial',\n      slots, errors\n    };\n  }\n  function run(config, query, response) {\n    const prepared = prepare(config, query);\n    return calculate(prepared, normalize(prepared, response));\n  }\n  return { prepare, normalize, calculate, run };\n})();\nconst prepareBookingInput = function prepareBookingInput(availability, config, request) {\n  if (!request || typeof request.requestId !== 'string' || !request.requestId.trim() ||\n      typeof request.professionalId !== 'string' || !request.professionalId.trim()) throw new Error('Solicitud inválida');\n  const prepared = availability.prepare(config, request);\n  const lead = config.booking?.minimumNoticeMinutes;\n  if (!Number.isInteger(lead) || lead < 0) throw new Error('Anticipación mínima inválida');\n  if (typeof request.start !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):[0-5]\\d:00(?:Z|[+-](?:0\\d|1[0-4]):[0-5]\\d)$/.test(request.start) ||\n      !Number.isFinite(Date.parse(request.start)) || new Date(request.start.slice(0, 10) + 'T00:00:00Z').toISOString().slice(0, 10) !== request.start.slice(0, 10)) throw new Error('Inicio inválido');\n  const selected = prepared.professionals[0];\n  const empty = { timeMin: prepared.timeMin, timeMax: prepared.timeMax,\n    calendars: { [selected.calendarRef]: { status: 'ok', busy: [] } } };\n  const possible = availability.calculate(prepared, availability.normalize(prepared, empty)).slots;\n  const slot = possible.find(s => Date.parse(s.start) === Date.parse(request.start));\n  if (!slot) throw new Error('Horario fuera de jornada, fecha o grilla');\n  const key = JSON.stringify([config.id, request.requestId]);\n  const identity = JSON.stringify([config.id, request.serviceId, slot.professionalId, slot.start, slot.end]);\n  const event = { ...slot, businessId: config.id, serviceId: request.serviceId, requestKey: key };\n  return { prepared, lead, slot, key, identity, event };\n};\nconst adapt = function adaptGoogleFreeBusy(httpResponse, prepared) {\n  if (!httpResponse || httpResponse.statusCode !== 200) return null;\n  const body = httpResponse.body;\n  if (!body || body.kind !== 'calendar#freeBusy' || !body.calendars || typeof body.calendars !== 'object' || Array.isArray(body.calendars)) return null;\n  const calendars = {};\n  for (const professional of prepared.professionals) {\n    const entry = body.calendars[professional.calendarRef];\n    if (!entry) continue;\n    const hasErrors = entry.errors != null && (!Array.isArray(entry.errors) || entry.errors.length > 0);\n    calendars[professional.calendarRef] = hasErrors\n      ? { status: 'error' }\n      : { status: 'ok', busy: entry.busy };\n  }\n  return { timeMin: body.timeMin, timeMax: body.timeMax, calendars };\n};\nconst google = (function createGoogleBooking() {\n  function eventBody(context, eventId) {\n    return { id: eventId, summary: 'PRUEBA H03 - Reserva ficticia', status: 'confirmed', transparency: 'opaque',\n      start: { dateTime: context.slot.start, timeZone: context.prepared.timezone },\n      end: { dateTime: context.slot.end, timeZone: context.prepared.timezone },\n      reminders: { useDefault: false },\n      extendedProperties: { private: { pilot: 'h03', operationId: eventId, businessId: context.event.businessId,\n        professionalId: context.slot.professionalId, serviceId: context.event.serviceId } } };\n  }\n  function availabilityDecision(availability, adapt, context, http, now) {\n    const result = availability.calculate(context.prepared, availability.normalize(context.prepared, adapt(http, context.prepared)));\n    if (result.status !== 'complete') return { canCreate: false, result: { status: 'unverifiable', code: 'calendar_unavailable' } };\n    const current = Date.parse(now);\n    if (!Number.isFinite(current)) throw new Error('Reloj inválido');\n    if (Date.parse(context.slot.start) <= current || Date.parse(context.slot.start) < current + context.lead * 60000) {\n      return { canCreate: false, result: { status: 'rejected', code: 'minimum_notice' } };\n    }\n    if (!result.slots.some(s => s.start === context.slot.start)) return { canCreate: false, result: { status: 'unavailable', code: 'slot_occupied' } };\n    return { canCreate: true };\n  }\n  function reconcile(context, eventId, getResponse, listResponse) {\n    const pending = code => ({ status: 'pending', code });\n    const event = getResponse?.body;\n    if (getResponse?.statusCode !== 200 || !event) return pending('event_unverified');\n    const privateData = event.extendedProperties?.private;\n    if (event.kind !== 'calendar#event' || event.id !== eventId || event.status !== 'confirmed' || event.transparency === 'transparent' ||\n        Date.parse(event.start?.dateTime) !== Date.parse(context.slot.start) || Date.parse(event.end?.dateTime) !== Date.parse(context.slot.end) ||\n        privateData?.pilot !== 'h03' || privateData?.operationId !== eventId || privateData?.businessId !== context.event.businessId ||\n        privateData?.professionalId !== context.slot.professionalId || privateData?.serviceId !== context.event.serviceId) return pending('event_mismatch');\n    const list = listResponse?.body;\n    // A partial page cannot certify absence of other appointments.\n    if (listResponse?.statusCode !== 200 || list?.kind !== 'calendar#events' || !Array.isArray(list.items) || list.nextPageToken) return pending('conflicts_unverified');\n    let foundOwn = false;\n    for (const item of list.items) {\n      if (!item || typeof item.id !== 'string' || !item.id) return pending('invalid_event_list');\n      if (item.id === eventId) {\n        if (item.status !== 'confirmed' || item.transparency === 'transparent' ||\n            Date.parse(item.start?.dateTime) !== Date.parse(context.slot.start) || Date.parse(item.end?.dateTime) !== Date.parse(context.slot.end)) return pending('event_changed');\n        foundOwn = true; continue;\n      }\n      if (item.status === 'cancelled' || item.transparency === 'transparent') continue;\n      // All-day or malformed events returned in the requested window are conservative conflicts.\n      const start = Date.parse(item.start?.dateTime), end = Date.parse(item.end?.dateTime);\n      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start ||\n          start < Date.parse(context.slot.end) && end > Date.parse(context.slot.start)) {\n        return { status: 'conflict', code: 'manual_review_required', eventId };\n      }\n    }\n    if (!foundOwn) return pending('event_not_in_list');\n    return { status: 'confirmed', event: { id: eventId, ...context.slot } };\n  }\n  return { eventBody, availabilityDecision, reconcile };\n})();\nconst context = $('Preparar reserva').first().json;\nreturn [{json: google.availabilityDecision(availability, adapt, context, $input.first().json, new Date().toISOString())}];"
+      }
+    },
+    {
+      "id": "Puede crear",
+      "name": "Puede crear",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        840,
+        280
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Puede crear-condition",
+              "leftValue": "={{ $json.canCreate === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "Liberar intento sin escritura",
+      "name": "Liberar intento sin escritura",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1120,
+        280
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT barberia_booking.abort($1::text,$2::text,$3::jsonb) AS result",
+        "options": {
+          "queryReplacement": "={{ [$('Preparar reserva').first().json.key, $('Preparar reserva').first().json.owner, JSON.stringify($json.result)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "SELECT_POSTGRES_CREDENTIAL",
+          "name": "H03 - Operaciones de reservas"
+        }
+      }
+    },
+    {
+      "id": "Registrar intento de escritura",
+      "name": "Registrar intento de escritura",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1400,
+        280
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT barberia_booking.arm($1::text,$2::text,$3::int) AS arm",
+        "options": {
+          "queryReplacement": "={{ [$('Preparar reserva').first().json.key, $('Preparar reserva').first().json.owner, $('Preparar reserva').first().json.lead] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "SELECT_POSTGRES_CREDENTIAL",
+          "name": "H03 - Operaciones de reservas"
+        }
+      }
+    },
+    {
+      "id": "Escritura habilitada",
+      "name": "Escritura habilitada",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        560
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "Escritura habilitada-condition",
+              "leftValue": "={{ $json.arm.granted === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "Devolver intento pendiente",
+      "name": "Devolver intento pendiente",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        560
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{json: {result: $input.first().json.arm.result}}];"
+      }
+    },
+    {
+      "id": "Preparar evento",
+      "name": "Preparar evento",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        560
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const availability = (function createAvailability() {\n  const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];\n  const minuteMs = 60000;\n  function check(condition, message) {\n    if (!condition) throw new Error(message);\n  }\n  function id(value) { return typeof value === 'string' && value.trim().length > 0; }\n  function dateValue(value) {\n    check(typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}$/.test(value), 'Fecha inválida');\n    const time = Date.parse(value + 'T00:00:00Z');\n    check(Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value, 'Fecha inválida');\n    return time;\n  }\n  function minute(value) {\n    check(typeof value === 'string' && /^(?:[01]\\d|2[0-3]):[0-5]\\d$/.test(value), 'Hora inválida (HH:mm)');\n    return Number(value.slice(0, 2)) * 60 + Number(value.slice(3));\n  }\n  function range(value) {\n    check(value && typeof value === 'object', 'Franja inválida');\n    const start = minute(value.start), end = minute(value.end);\n    check(end > start, 'La franja debe terminar después de comenzar, en el mismo día');\n    return { start, end };\n  }\n  function schedule(value) {\n    check(value && typeof value === 'object' && !Array.isArray(value), 'Falta jornada');\n    const out = {};\n    for (const [day, ranges] of Object.entries(value)) {\n      check(days.includes(day) && Array.isArray(ranges), 'Jornada inválida');\n      out[day] = ranges.map(range).sort((a, b) => a.start - b.start);\n      out[day].forEach((r, i, all) => check(i === 0 || all[i - 1].end <= r.start, 'Jornadas superpuestas'));\n    }\n    return out;\n  }\n  function unique(items, key) {\n    check(items.every(x => x && id(x[key])) && new Set(items.map(x => x[key])).size === items.length,\n      'Identificadores inválidos o repetidos: ' + key);\n  }\n  // Resolve wall-clock time with IANA rules. Refuse ambiguous/nonexistent local times.\n  function clock(timezone) {\n    let formatter;\n    try {\n      formatter = new Intl.DateTimeFormat('en-CA', {\n        timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',\n        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'\n      });\n    } catch { throw new Error('Zona horaria inválida'); }\n    function wall(ms) {\n      const p = Object.fromEntries(formatter.formatToParts(new Date(ms)).map(x => [x.type, x.value]));\n      return Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}Z`);\n    }\n    const cache = new Map();\n    function resolve(date, minutes) {\n      const target = dateValue(date) + minutes * minuteMs;\n      if (cache.has(target)) return cache.get(target);\n      const offsets = new Set([-36, -12, 0, 12, 36].map(hours => {\n        const sample = target + hours * 3600000;\n        return wall(sample) - sample;\n      }));\n      const matches = [...offsets].map(offset => target - offset).filter(ms => wall(ms) === target);\n      check(matches.length === 1, 'Hora local ambigua o inexistente; no se ofrece disponibilidad');\n      cache.set(target, matches[0]);\n      return matches[0];\n    }\n    function iso(ms) {\n      const local = wall(ms), offsetMinutes = Math.round((local - ms) / minuteMs);\n      const abs = Math.abs(offsetMinutes);\n      const offset = (offsetMinutes < 0 ? '-' : '+') + String(Math.floor(abs / 60)).padStart(2, '0') + ':' + String(abs % 60).padStart(2, '0');\n      return new Date(local).toISOString().slice(0, 19) + offset;\n    }\n    return { resolve, iso };\n  }\n  function timestamp(value) {\n    check(typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d{1,3})?(?:Z|[+-](?:0\\d|1[0-4]):[0-5]\\d)$/.test(value), 'Timestamp inválido o sin zona');\n    dateValue(value.slice(0, 10));\n    const ms = Date.parse(value);\n    check(Number.isFinite(ms), 'Timestamp inválido');\n    return ms;\n  }\n  function prepare(config, query) {\n    check(config && query && typeof query === 'object', 'Falta configuración o consulta');\n    check(id(config.id) && query.businessId === config.id, 'Negocio desconocido');\n    const day = days[new Date(dateValue(query.date)).getUTCDay()];\n    check(id(config.timezone), 'Falta zona horaria');\n    const tz = clock(config.timezone);\n    check(Number.isInteger(config.slotStepMinutes) && config.slotStepMinutes > 0 && config.slotStepMinutes <= 1440, 'Paso de candidatos inválido');\n    check(Array.isArray(config.services) && config.services.length > 0, 'Faltan servicios');\n    unique(config.services, 'id');\n    config.services.forEach(s => check(Number.isInteger(s.durationMinutes) && s.durationMinutes > 0 && s.durationMinutes <= 1440, 'Duración inválida'));\n    const service = config.services.find(s => s.id === query.serviceId);\n    check(service, 'Servicio desconocido');\n    check(Array.isArray(config.professionals) && config.professionals.length > 0, 'Faltan profesionales');\n    unique(config.professionals, 'id');\n    unique(config.professionals, 'calendarRef');\n    const opening = schedule(config.openingHours)[day] || [];\n    const requested = query.timeWindow == null ? { start: 0, end: 1440 } : range(query.timeWindow);\n    const professionals = config.professionals.map(p => {\n      check(Array.isArray(p.serviceIds) && p.serviceIds.every(s => config.services.some(v => v.id === s)), 'Servicios del profesional inválidos');\n      const working = schedule(p.workingHours)[day] || [];\n      return { ...p, working };\n    });\n    if (query.professionalId != null) {\n      check(id(query.professionalId) && professionals.some(p => p.id === query.professionalId && p.serviceIds.includes(service.id)), 'Profesional desconocido o no habilitado');\n    }\n    const selected = professionals.filter(p => p.serviceIds.includes(service.id) && (query.professionalId == null || p.id === query.professionalId));\n    const preparedProfessionals = selected.map(p => {\n      const windows = [];\n      for (const local of opening) for (const work of p.working) {\n        const start = Math.max(local.start, work.start, requested.start);\n        const end = Math.min(local.end, work.end, requested.end);\n        if (start < end) windows.push({ start, end, anchor: local.start });\n      }\n      return { id: p.id, name: p.name, calendarRef: p.calendarRef, windows };\n    });\n    return {\n      businessId: config.id, date: query.date, serviceId: service.id, timezone: config.timezone,\n      durationMinutes: service.durationMinutes, slotStepMinutes: config.slotStepMinutes,\n      timeMin: tz.iso(tz.resolve(query.date, 0)), timeMax: tz.iso(tz.resolve(query.date, 1440)),\n      professionals: preparedProfessionals\n    };\n  }\n  function normalize(prepared, response) {\n    let coverageOk = false;\n    try {\n      coverageOk = timestamp(response.timeMin) <= timestamp(prepared.timeMin) && timestamp(response.timeMax) >= timestamp(prepared.timeMax);\n    } catch { /* A missing/unverified response is never free. */ }\n    return prepared.professionals.map(p => {\n      const result = { professionalId: p.id, status: 'error', code: 'invalid_coverage', busy: [] };\n      if (!coverageOk) return result;\n      const calendar = response?.calendars?.[p.calendarRef];\n      if (!calendar) return { ...result, code: 'missing_calendar' };\n      if (calendar.status !== 'ok' || (calendar.errors != null && (!Array.isArray(calendar.errors) || calendar.errors.length > 0))) {\n        return { ...result, code: 'calendar_error' };\n      }\n      try {\n        check(Array.isArray(calendar.busy), 'Faltan bloques');\n        const busy = calendar.busy.map(b => {\n          const start = timestamp(b.start), end = timestamp(b.end);\n          check(start < end, 'Bloque inválido');\n          return { start, end };\n        });\n        return { professionalId: p.id, status: 'ok', busy };\n      } catch { return { ...result, code: 'invalid_busy' }; }\n    });\n  }\n  function calculate(prepared, calendars) {\n    const tz = clock(prepared.timezone), slots = [], errors = [];\n    for (const p of prepared.professionals) {\n      const calendar = calendars.find(c => c.professionalId === p.id);\n      if (!calendar || calendar.status !== 'ok') {\n        errors.push({ professionalId: p.id, code: calendar?.code || 'missing_calendar' });\n        continue;\n      }\n      const seen = new Set();\n      for (const w of p.windows) {\n        // Grid anchored at each business opening, independent of the query's start.\n        const first = w.anchor + Math.ceil((w.start - w.anchor) / prepared.slotStepMinutes) * prepared.slotStepMinutes;\n        for (let m = first; m + prepared.durationMinutes <= w.end; m += prepared.slotStepMinutes) {\n          const start = tz.resolve(prepared.date, m), end = start + prepared.durationMinutes * minuteMs;\n          const wallEnd = tz.resolve(prepared.date, m + prepared.durationMinutes);\n          check(end === wallEnd, 'Cambio de zona dentro del turno; disponibilidad no verificable');\n          if (!seen.has(start) && !calendar.busy.some(b => start < b.end && end > b.start)) {\n            slots.push({ professionalId: p.id, start: tz.iso(start), end: tz.iso(end) });\n            seen.add(start);\n          }\n        }\n      }\n    }\n    slots.sort((a, b) => Date.parse(a.start) - Date.parse(b.start) || a.professionalId.localeCompare(b.professionalId));\n    return {\n      businessId: prepared.businessId, date: prepared.date, serviceId: prepared.serviceId, timezone: prepared.timezone,\n      status: errors.length === 0 ? 'complete' : errors.length === prepared.professionals.length ? 'unverifiable' : 'partial',\n      slots, errors\n    };\n  }\n  function run(config, query, response) {\n    const prepared = prepare(config, query);\n    return calculate(prepared, normalize(prepared, response));\n  }\n  return { prepare, normalize, calculate, run };\n})();\nconst prepareBookingInput = function prepareBookingInput(availability, config, request) {\n  if (!request || typeof request.requestId !== 'string' || !request.requestId.trim() ||\n      typeof request.professionalId !== 'string' || !request.professionalId.trim()) throw new Error('Solicitud inválida');\n  const prepared = availability.prepare(config, request);\n  const lead = config.booking?.minimumNoticeMinutes;\n  if (!Number.isInteger(lead) || lead < 0) throw new Error('Anticipación mínima inválida');\n  if (typeof request.start !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):[0-5]\\d:00(?:Z|[+-](?:0\\d|1[0-4]):[0-5]\\d)$/.test(request.start) ||\n      !Number.isFinite(Date.parse(request.start)) || new Date(request.start.slice(0, 10) + 'T00:00:00Z').toISOString().slice(0, 10) !== request.start.slice(0, 10)) throw new Error('Inicio inválido');\n  const selected = prepared.professionals[0];\n  const empty = { timeMin: prepared.timeMin, timeMax: prepared.timeMax,\n    calendars: { [selected.calendarRef]: { status: 'ok', busy: [] } } };\n  const possible = availability.calculate(prepared, availability.normalize(prepared, empty)).slots;\n  const slot = possible.find(s => Date.parse(s.start) === Date.parse(request.start));\n  if (!slot) throw new Error('Horario fuera de jornada, fecha o grilla');\n  const key = JSON.stringify([config.id, request.requestId]);\n  const identity = JSON.stringify([config.id, request.serviceId, slot.professionalId, slot.start, slot.end]);\n  const event = { ...slot, businessId: config.id, serviceId: request.serviceId, requestKey: key };\n  return { prepared, lead, slot, key, identity, event };\n};\nconst adapt = function adaptGoogleFreeBusy(httpResponse, prepared) {\n  if (!httpResponse || httpResponse.statusCode !== 200) return null;\n  const body = httpResponse.body;\n  if (!body || body.kind !== 'calendar#freeBusy' || !body.calendars || typeof body.calendars !== 'object' || Array.isArray(body.calendars)) return null;\n  const calendars = {};\n  for (const professional of prepared.professionals) {\n    const entry = body.calendars[professional.calendarRef];\n    if (!entry) continue;\n    const hasErrors = entry.errors != null && (!Array.isArray(entry.errors) || entry.errors.length > 0);\n    calendars[professional.calendarRef] = hasErrors\n      ? { status: 'error' }\n      : { status: 'ok', busy: entry.busy };\n  }\n  return { timeMin: body.timeMin, timeMax: body.timeMax, calendars };\n};\nconst google = (function createGoogleBooking() {\n  function eventBody(context, eventId) {\n    return { id: eventId, summary: 'PRUEBA H03 - Reserva ficticia', status: 'confirmed', transparency: 'opaque',\n      start: { dateTime: context.slot.start, timeZone: context.prepared.timezone },\n      end: { dateTime: context.slot.end, timeZone: context.prepared.timezone },\n      reminders: { useDefault: false },\n      extendedProperties: { private: { pilot: 'h03', operationId: eventId, businessId: context.event.businessId,\n        professionalId: context.slot.professionalId, serviceId: context.event.serviceId } } };\n  }\n  function availabilityDecision(availability, adapt, context, http, now) {\n    const result = availability.calculate(context.prepared, availability.normalize(context.prepared, adapt(http, context.prepared)));\n    if (result.status !== 'complete') return { canCreate: false, result: { status: 'unverifiable', code: 'calendar_unavailable' } };\n    const current = Date.parse(now);\n    if (!Number.isFinite(current)) throw new Error('Reloj inválido');\n    if (Date.parse(context.slot.start) <= current || Date.parse(context.slot.start) < current + context.lead * 60000) {\n      return { canCreate: false, result: { status: 'rejected', code: 'minimum_notice' } };\n    }\n    if (!result.slots.some(s => s.start === context.slot.start)) return { canCreate: false, result: { status: 'unavailable', code: 'slot_occupied' } };\n    return { canCreate: true };\n  }\n  function reconcile(context, eventId, getResponse, listResponse) {\n    const pending = code => ({ status: 'pending', code });\n    const event = getResponse?.body;\n    if (getResponse?.statusCode !== 200 || !event) return pending('event_unverified');\n    const privateData = event.extendedProperties?.private;\n    if (event.kind !== 'calendar#event' || event.id !== eventId || event.status !== 'confirmed' || event.transparency === 'transparent' ||\n        Date.parse(event.start?.dateTime) !== Date.parse(context.slot.start) || Date.parse(event.end?.dateTime) !== Date.parse(context.slot.end) ||\n        privateData?.pilot !== 'h03' || privateData?.operationId !== eventId || privateData?.businessId !== context.event.businessId ||\n        privateData?.professionalId !== context.slot.professionalId || privateData?.serviceId !== context.event.serviceId) return pending('event_mismatch');\n    const list = listResponse?.body;\n    // A partial page cannot certify absence of other appointments.\n    if (listResponse?.statusCode !== 200 || list?.kind !== 'calendar#events' || !Array.isArray(list.items) || list.nextPageToken) return pending('conflicts_unverified');\n    let foundOwn = false;\n    for (const item of list.items) {\n      if (!item || typeof item.id !== 'string' || !item.id) return pending('invalid_event_list');\n      if (item.id === eventId) {\n        if (item.status !== 'confirmed' || item.transparency === 'transparent' ||\n            Date.parse(item.start?.dateTime) !== Date.parse(context.slot.start) || Date.parse(item.end?.dateTime) !== Date.parse(context.slot.end)) return pending('event_changed');\n        foundOwn = true; continue;\n      }\n      if (item.status === 'cancelled' || item.transparency === 'transparent') continue;\n      // All-day or malformed events returned in the requested window are conservative conflicts.\n      const start = Date.parse(item.start?.dateTime), end = Date.parse(item.end?.dateTime);\n      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start ||\n          start < Date.parse(context.slot.end) && end > Date.parse(context.slot.start)) {\n        return { status: 'conflict', code: 'manual_review_required', eventId };\n      }\n    }\n    if (!foundOwn) return pending('event_not_in_list');\n    return { status: 'confirmed', event: { id: eventId, ...context.slot } };\n  }\n  return { eventBody, availabilityDecision, reconcile };\n})();\nreturn [{json: {body:google.eventBody($('Preparar reserva').first().json,$('Reclamar solicitud').first().json.claim.eventId)}}];"
+      }
+    },
+    {
+      "id": "Crear evento de prueba",
+      "name": "Crear evento de prueba",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        840,
+        560
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent($('Preparar reserva').first().json.calendarRef) + '/events' + '?sendUpdates=none' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleCalendarOAuth2Api",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.body }}"
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "SELECT_GOOGLE_CREDENTIAL",
+          "name": "Google Calendar - seleccionar credencial"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": false
+    },
+    {
+      "id": "Recuperar evento",
+      "name": "Recuperar evento",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1120,
+        560
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent($('Preparar reserva').first().json.calendarRef) + '/events' + '/' + encodeURIComponent($('Reclamar solicitud').first().json.claim.eventId) }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleCalendarOAuth2Api",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "SELECT_GOOGLE_CREDENTIAL",
+          "name": "Google Calendar - seleccionar credencial"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": false
+    },
+    {
+      "id": "Comprobar superposiciones",
+      "name": "Comprobar superposiciones",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1400,
+        560
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent($('Preparar reserva').first().json.calendarRef) + '/events' + '?singleEvents=true&showDeleted=false&maxResults=2500&timeMin=' + encodeURIComponent($('Preparar reserva').first().json.slot.start) + '&timeMax=' + encodeURIComponent($('Preparar reserva').first().json.slot.end) }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleCalendarOAuth2Api",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "SELECT_GOOGLE_CREDENTIAL",
+          "name": "Google Calendar - seleccionar credencial"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": false
+    },
+    {
+      "id": "Evaluar confirmacion",
+      "name": "Evaluar confirmacion",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        840
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const availability = (function createAvailability() {\n  const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];\n  const minuteMs = 60000;\n  function check(condition, message) {\n    if (!condition) throw new Error(message);\n  }\n  function id(value) { return typeof value === 'string' && value.trim().length > 0; }\n  function dateValue(value) {\n    check(typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}$/.test(value), 'Fecha inválida');\n    const time = Date.parse(value + 'T00:00:00Z');\n    check(Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value, 'Fecha inválida');\n    return time;\n  }\n  function minute(value) {\n    check(typeof value === 'string' && /^(?:[01]\\d|2[0-3]):[0-5]\\d$/.test(value), 'Hora inválida (HH:mm)');\n    return Number(value.slice(0, 2)) * 60 + Number(value.slice(3));\n  }\n  function range(value) {\n    check(value && typeof value === 'object', 'Franja inválida');\n    const start = minute(value.start), end = minute(value.end);\n    check(end > start, 'La franja debe terminar después de comenzar, en el mismo día');\n    return { start, end };\n  }\n  function schedule(value) {\n    check(value && typeof value === 'object' && !Array.isArray(value), 'Falta jornada');\n    const out = {};\n    for (const [day, ranges] of Object.entries(value)) {\n      check(days.includes(day) && Array.isArray(ranges), 'Jornada inválida');\n      out[day] = ranges.map(range).sort((a, b) => a.start - b.start);\n      out[day].forEach((r, i, all) => check(i === 0 || all[i - 1].end <= r.start, 'Jornadas superpuestas'));\n    }\n    return out;\n  }\n  function unique(items, key) {\n    check(items.every(x => x && id(x[key])) && new Set(items.map(x => x[key])).size === items.length,\n      'Identificadores inválidos o repetidos: ' + key);\n  }\n  // Resolve wall-clock time with IANA rules. Refuse ambiguous/nonexistent local times.\n  function clock(timezone) {\n    let formatter;\n    try {\n      formatter = new Intl.DateTimeFormat('en-CA', {\n        timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',\n        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'\n      });\n    } catch { throw new Error('Zona horaria inválida'); }\n    function wall(ms) {\n      const p = Object.fromEntries(formatter.formatToParts(new Date(ms)).map(x => [x.type, x.value]));\n      return Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}Z`);\n    }\n    const cache = new Map();\n    function resolve(date, minutes) {\n      const target = dateValue(date) + minutes * minuteMs;\n      if (cache.has(target)) return cache.get(target);\n      const offsets = new Set([-36, -12, 0, 12, 36].map(hours => {\n        const sample = target + hours * 3600000;\n        return wall(sample) - sample;\n      }));\n      const matches = [...offsets].map(offset => target - offset).filter(ms => wall(ms) === target);\n      check(matches.length === 1, 'Hora local ambigua o inexistente; no se ofrece disponibilidad');\n      cache.set(target, matches[0]);\n      return matches[0];\n    }\n    function iso(ms) {\n      const local = wall(ms), offsetMinutes = Math.round((local - ms) / minuteMs);\n      const abs = Math.abs(offsetMinutes);\n      const offset = (offsetMinutes < 0 ? '-' : '+') + String(Math.floor(abs / 60)).padStart(2, '0') + ':' + String(abs % 60).padStart(2, '0');\n      return new Date(local).toISOString().slice(0, 19) + offset;\n    }\n    return { resolve, iso };\n  }\n  function timestamp(value) {\n    check(typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d{1,3})?(?:Z|[+-](?:0\\d|1[0-4]):[0-5]\\d)$/.test(value), 'Timestamp inválido o sin zona');\n    dateValue(value.slice(0, 10));\n    const ms = Date.parse(value);\n    check(Number.isFinite(ms), 'Timestamp inválido');\n    return ms;\n  }\n  function prepare(config, query) {\n    check(config && query && typeof query === 'object', 'Falta configuración o consulta');\n    check(id(config.id) && query.businessId === config.id, 'Negocio desconocido');\n    const day = days[new Date(dateValue(query.date)).getUTCDay()];\n    check(id(config.timezone), 'Falta zona horaria');\n    const tz = clock(config.timezone);\n    check(Number.isInteger(config.slotStepMinutes) && config.slotStepMinutes > 0 && config.slotStepMinutes <= 1440, 'Paso de candidatos inválido');\n    check(Array.isArray(config.services) && config.services.length > 0, 'Faltan servicios');\n    unique(config.services, 'id');\n    config.services.forEach(s => check(Number.isInteger(s.durationMinutes) && s.durationMinutes > 0 && s.durationMinutes <= 1440, 'Duración inválida'));\n    const service = config.services.find(s => s.id === query.serviceId);\n    check(service, 'Servicio desconocido');\n    check(Array.isArray(config.professionals) && config.professionals.length > 0, 'Faltan profesionales');\n    unique(config.professionals, 'id');\n    unique(config.professionals, 'calendarRef');\n    const opening = schedule(config.openingHours)[day] || [];\n    const requested = query.timeWindow == null ? { start: 0, end: 1440 } : range(query.timeWindow);\n    const professionals = config.professionals.map(p => {\n      check(Array.isArray(p.serviceIds) && p.serviceIds.every(s => config.services.some(v => v.id === s)), 'Servicios del profesional inválidos');\n      const working = schedule(p.workingHours)[day] || [];\n      return { ...p, working };\n    });\n    if (query.professionalId != null) {\n      check(id(query.professionalId) && professionals.some(p => p.id === query.professionalId && p.serviceIds.includes(service.id)), 'Profesional desconocido o no habilitado');\n    }\n    const selected = professionals.filter(p => p.serviceIds.includes(service.id) && (query.professionalId == null || p.id === query.professionalId));\n    const preparedProfessionals = selected.map(p => {\n      const windows = [];\n      for (const local of opening) for (const work of p.working) {\n        const start = Math.max(local.start, work.start, requested.start);\n        const end = Math.min(local.end, work.end, requested.end);\n        if (start < end) windows.push({ start, end, anchor: local.start });\n      }\n      return { id: p.id, name: p.name, calendarRef: p.calendarRef, windows };\n    });\n    return {\n      businessId: config.id, date: query.date, serviceId: service.id, timezone: config.timezone,\n      durationMinutes: service.durationMinutes, slotStepMinutes: config.slotStepMinutes,\n      timeMin: tz.iso(tz.resolve(query.date, 0)), timeMax: tz.iso(tz.resolve(query.date, 1440)),\n      professionals: preparedProfessionals\n    };\n  }\n  function normalize(prepared, response) {\n    let coverageOk = false;\n    try {\n      coverageOk = timestamp(response.timeMin) <= timestamp(prepared.timeMin) && timestamp(response.timeMax) >= timestamp(prepared.timeMax);\n    } catch { /* A missing/unverified response is never free. */ }\n    return prepared.professionals.map(p => {\n      const result = { professionalId: p.id, status: 'error', code: 'invalid_coverage', busy: [] };\n      if (!coverageOk) return result;\n      const calendar = response?.calendars?.[p.calendarRef];\n      if (!calendar) return { ...result, code: 'missing_calendar' };\n      if (calendar.status !== 'ok' || (calendar.errors != null && (!Array.isArray(calendar.errors) || calendar.errors.length > 0))) {\n        return { ...result, code: 'calendar_error' };\n      }\n      try {\n        check(Array.isArray(calendar.busy), 'Faltan bloques');\n        const busy = calendar.busy.map(b => {\n          const start = timestamp(b.start), end = timestamp(b.end);\n          check(start < end, 'Bloque inválido');\n          return { start, end };\n        });\n        return { professionalId: p.id, status: 'ok', busy };\n      } catch { return { ...result, code: 'invalid_busy' }; }\n    });\n  }\n  function calculate(prepared, calendars) {\n    const tz = clock(prepared.timezone), slots = [], errors = [];\n    for (const p of prepared.professionals) {\n      const calendar = calendars.find(c => c.professionalId === p.id);\n      if (!calendar || calendar.status !== 'ok') {\n        errors.push({ professionalId: p.id, code: calendar?.code || 'missing_calendar' });\n        continue;\n      }\n      const seen = new Set();\n      for (const w of p.windows) {\n        // Grid anchored at each business opening, independent of the query's start.\n        const first = w.anchor + Math.ceil((w.start - w.anchor) / prepared.slotStepMinutes) * prepared.slotStepMinutes;\n        for (let m = first; m + prepared.durationMinutes <= w.end; m += prepared.slotStepMinutes) {\n          const start = tz.resolve(prepared.date, m), end = start + prepared.durationMinutes * minuteMs;\n          const wallEnd = tz.resolve(prepared.date, m + prepared.durationMinutes);\n          check(end === wallEnd, 'Cambio de zona dentro del turno; disponibilidad no verificable');\n          if (!seen.has(start) && !calendar.busy.some(b => start < b.end && end > b.start)) {\n            slots.push({ professionalId: p.id, start: tz.iso(start), end: tz.iso(end) });\n            seen.add(start);\n          }\n        }\n      }\n    }\n    slots.sort((a, b) => Date.parse(a.start) - Date.parse(b.start) || a.professionalId.localeCompare(b.professionalId));\n    return {\n      businessId: prepared.businessId, date: prepared.date, serviceId: prepared.serviceId, timezone: prepared.timezone,\n      status: errors.length === 0 ? 'complete' : errors.length === prepared.professionals.length ? 'unverifiable' : 'partial',\n      slots, errors\n    };\n  }\n  function run(config, query, response) {\n    const prepared = prepare(config, query);\n    return calculate(prepared, normalize(prepared, response));\n  }\n  return { prepare, normalize, calculate, run };\n})();\nconst prepareBookingInput = function prepareBookingInput(availability, config, request) {\n  if (!request || typeof request.requestId !== 'string' || !request.requestId.trim() ||\n      typeof request.professionalId !== 'string' || !request.professionalId.trim()) throw new Error('Solicitud inválida');\n  const prepared = availability.prepare(config, request);\n  const lead = config.booking?.minimumNoticeMinutes;\n  if (!Number.isInteger(lead) || lead < 0) throw new Error('Anticipación mínima inválida');\n  if (typeof request.start !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):[0-5]\\d:00(?:Z|[+-](?:0\\d|1[0-4]):[0-5]\\d)$/.test(request.start) ||\n      !Number.isFinite(Date.parse(request.start)) || new Date(request.start.slice(0, 10) + 'T00:00:00Z').toISOString().slice(0, 10) !== request.start.slice(0, 10)) throw new Error('Inicio inválido');\n  const selected = prepared.professionals[0];\n  const empty = { timeMin: prepared.timeMin, timeMax: prepared.timeMax,\n    calendars: { [selected.calendarRef]: { status: 'ok', busy: [] } } };\n  const possible = availability.calculate(prepared, availability.normalize(prepared, empty)).slots;\n  const slot = possible.find(s => Date.parse(s.start) === Date.parse(request.start));\n  if (!slot) throw new Error('Horario fuera de jornada, fecha o grilla');\n  const key = JSON.stringify([config.id, request.requestId]);\n  const identity = JSON.stringify([config.id, request.serviceId, slot.professionalId, slot.start, slot.end]);\n  const event = { ...slot, businessId: config.id, serviceId: request.serviceId, requestKey: key };\n  return { prepared, lead, slot, key, identity, event };\n};\nconst adapt = function adaptGoogleFreeBusy(httpResponse, prepared) {\n  if (!httpResponse || httpResponse.statusCode !== 200) return null;\n  const body = httpResponse.body;\n  if (!body || body.kind !== 'calendar#freeBusy' || !body.calendars || typeof body.calendars !== 'object' || Array.isArray(body.calendars)) return null;\n  const calendars = {};\n  for (const professional of prepared.professionals) {\n    const entry = body.calendars[professional.calendarRef];\n    if (!entry) continue;\n    const hasErrors = entry.errors != null && (!Array.isArray(entry.errors) || entry.errors.length > 0);\n    calendars[professional.calendarRef] = hasErrors\n      ? { status: 'error' }\n      : { status: 'ok', busy: entry.busy };\n  }\n  return { timeMin: body.timeMin, timeMax: body.timeMax, calendars };\n};\nconst google = (function createGoogleBooking() {\n  function eventBody(context, eventId) {\n    return { id: eventId, summary: 'PRUEBA H03 - Reserva ficticia', status: 'confirmed', transparency: 'opaque',\n      start: { dateTime: context.slot.start, timeZone: context.prepared.timezone },\n      end: { dateTime: context.slot.end, timeZone: context.prepared.timezone },\n      reminders: { useDefault: false },\n      extendedProperties: { private: { pilot: 'h03', operationId: eventId, businessId: context.event.businessId,\n        professionalId: context.slot.professionalId, serviceId: context.event.serviceId } } };\n  }\n  function availabilityDecision(availability, adapt, context, http, now) {\n    const result = availability.calculate(context.prepared, availability.normalize(context.prepared, adapt(http, context.prepared)));\n    if (result.status !== 'complete') return { canCreate: false, result: { status: 'unverifiable', code: 'calendar_unavailable' } };\n    const current = Date.parse(now);\n    if (!Number.isFinite(current)) throw new Error('Reloj inválido');\n    if (Date.parse(context.slot.start) <= current || Date.parse(context.slot.start) < current + context.lead * 60000) {\n      return { canCreate: false, result: { status: 'rejected', code: 'minimum_notice' } };\n    }\n    if (!result.slots.some(s => s.start === context.slot.start)) return { canCreate: false, result: { status: 'unavailable', code: 'slot_occupied' } };\n    return { canCreate: true };\n  }\n  function reconcile(context, eventId, getResponse, listResponse) {\n    const pending = code => ({ status: 'pending', code });\n    const event = getResponse?.body;\n    if (getResponse?.statusCode !== 200 || !event) return pending('event_unverified');\n    const privateData = event.extendedProperties?.private;\n    if (event.kind !== 'calendar#event' || event.id !== eventId || event.status !== 'confirmed' || event.transparency === 'transparent' ||\n        Date.parse(event.start?.dateTime) !== Date.parse(context.slot.start) || Date.parse(event.end?.dateTime) !== Date.parse(context.slot.end) ||\n        privateData?.pilot !== 'h03' || privateData?.operationId !== eventId || privateData?.businessId !== context.event.businessId ||\n        privateData?.professionalId !== context.slot.professionalId || privateData?.serviceId !== context.event.serviceId) return pending('event_mismatch');\n    const list = listResponse?.body;\n    // A partial page cannot certify absence of other appointments.\n    if (listResponse?.statusCode !== 200 || list?.kind !== 'calendar#events' || !Array.isArray(list.items) || list.nextPageToken) return pending('conflicts_unverified');\n    let foundOwn = false;\n    for (const item of list.items) {\n      if (!item || typeof item.id !== 'string' || !item.id) return pending('invalid_event_list');\n      if (item.id === eventId) {\n        if (item.status !== 'confirmed' || item.transparency === 'transparent' ||\n            Date.parse(item.start?.dateTime) !== Date.parse(context.slot.start) || Date.parse(item.end?.dateTime) !== Date.parse(context.slot.end)) return pending('event_changed');\n        foundOwn = true; continue;\n      }\n      if (item.status === 'cancelled' || item.transparency === 'transparent') continue;\n      // All-day or malformed events returned in the requested window are conservative conflicts.\n      const start = Date.parse(item.start?.dateTime), end = Date.parse(item.end?.dateTime);\n      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start ||\n          start < Date.parse(context.slot.end) && end > Date.parse(context.slot.start)) {\n        return { status: 'conflict', code: 'manual_review_required', eventId };\n      }\n    }\n    if (!foundOwn) return pending('event_not_in_list');\n    return { status: 'confirmed', event: { id: eventId, ...context.slot } };\n  }\n  return { eventBody, availabilityDecision, reconcile };\n})();\nreturn [{json:{result:google.reconcile($('Preparar reserva').first().json,$('Reclamar solicitud').first().json.claim.eventId,$('Recuperar evento').first().json,$input.first().json)}}];"
+      }
+    },
+    {
+      "id": "Guardar reconciliacion",
+      "name": "Guardar reconciliacion",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        280,
+        840
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT barberia_booking.finish($1::text,$2::text,$3::jsonb) AS result",
+        "options": {
+          "queryReplacement": "={{ [$('Preparar reserva').first().json.key, $('Reclamar solicitud').first().json.claim.eventId, JSON.stringify($json.result)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "SELECT_POSTGRES_CREDENTIAL",
+          "name": "H03 - Operaciones de reservas"
+        }
+      }
+    },
+    {
+      "id": "Resultado de reserva",
+      "name": "Resultado de reserva",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        840
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "return [{json:{requestId:$('Preparar reserva').first().json.requestId, result:$input.first().json.result}}];"
+      }
+    }
+  ],
+  "connections": {
+    "Ejecutar reserva de prueba": {
+      "main": [
+        [
+          {
+            "node": "Elegir reserva",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Elegir reserva": {
+      "main": [
+        [
+          {
+            "node": "Preparar reserva",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparar reserva": {
+      "main": [
+        [
+          {
+            "node": "Reclamar solicitud",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reclamar solicitud": {
+      "main": [
+        [
+          {
+            "node": "Solicitud nueva",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Solicitud nueva": {
+      "main": [
+        [
+          {
+            "node": "Revalidar Google",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Recuperar solicitud",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recuperar solicitud": {
+      "main": [
+        [
+          {
+            "node": "Recuperar evento",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Devolver rechazo operativo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Devolver rechazo operativo": {
+      "main": [
+        [
+          {
+            "node": "Resultado de reserva",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Revalidar Google": {
+      "main": [
+        [
+          {
+            "node": "Evaluar disponibilidad",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluar disponibilidad": {
+      "main": [
+        [
+          {
+            "node": "Puede crear",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Puede crear": {
+      "main": [
+        [
+          {
+            "node": "Registrar intento de escritura",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Liberar intento sin escritura",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Liberar intento sin escritura": {
+      "main": [
+        [
+          {
+            "node": "Resultado de reserva",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Registrar intento de escritura": {
+      "main": [
+        [
+          {
+            "node": "Escritura habilitada",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Escritura habilitada": {
+      "main": [
+        [
+          {
+            "node": "Preparar evento",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Devolver intento pendiente",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Devolver intento pendiente": {
+      "main": [
+        [
+          {
+            "node": "Resultado de reserva",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparar evento": {
+      "main": [
+        [
+          {
+            "node": "Crear evento de prueba",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Crear evento de prueba": {
+      "main": [
+        [
+          {
+            "node": "Recuperar evento",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recuperar evento": {
+      "main": [
+        [
+          {
+            "node": "Comprobar superposiciones",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Comprobar superposiciones": {
+      "main": [
+        [
+          {
+            "node": "Evaluar confirmacion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluar confirmacion": {
+      "main": [
+        [
+          {
+            "node": "Guardar reconciliacion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Guardar reconciliacion": {
+      "main": [
+        [
+          {
+            "node": "Resultado de reserva",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Argentina/Cordoba",
+    "saveManualExecutions": true,
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  }
+}

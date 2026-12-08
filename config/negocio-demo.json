@@ -1,0 +1,19 @@
+{
+  "id": "barberia-demo",
+  "timezone": "America/Argentina/Cordoba",
+  "slotStepMinutes": 30,
+  "openingHours": { "monday": [{ "start": "15:00", "end": "18:00" }] },
+  "services": [{ "id": "corte", "name": "Corte", "durationMinutes": 30 }],
+  "professionals": [
+    {
+      "id": "prof-01", "name": "Nico", "calendarRef": "cal-demo-01",
+      "serviceIds": ["corte"],
+      "workingHours": { "monday": [{ "start": "15:00", "end": "18:00" }] }
+    },
+    {
+      "id": "prof-02", "name": "Juan", "calendarRef": "cal-demo-02",
+      "serviceIds": ["corte"],
+      "workingHours": { "monday": [{ "start": "15:00", "end": "18:00" }] }
+    }
+  ]
+}

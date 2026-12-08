@@ -1,0 +1,4 @@
+{
+  "credential": { "id": "SELECT_GOOGLE_CREDENTIAL", "name": "Google Calendar - seleccionar credencial" },
+  "calendars": { "prof-01": "cal-demo-01", "prof-02": "cal-demo-02" }
+}

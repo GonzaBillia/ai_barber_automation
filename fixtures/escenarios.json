@@ -1,0 +1,56 @@
+{
+  "query": {
+    "businessId": "barberia-demo", "date": "2026-12-07", "serviceId": "corte",
+    "professionalId": null, "timeWindow": { "start": "15:00", "end": "18:00" }
+  },
+  "scenarios": [
+    {
+      "id": "nico-ocupado-1600",
+      "response": {
+        "timeMin": "2026-12-07T00:00:00-03:00", "timeMax": "2026-12-08T00:00:00-03:00",
+        "calendars": {
+          "cal-demo-01": { "status": "ok", "busy": [{ "start": "2026-12-07T16:00:00-03:00", "end": "2026-12-07T16:30:00-03:00" }] },
+          "cal-demo-02": { "status": "ok", "busy": [] }
+        }
+      },
+      "expected": {
+        "status": "complete", "errorProfessionals": [],
+        "starts": {
+          "prof-01": ["15:00", "15:30", "16:30", "17:00", "17:30"],
+          "prof-02": ["15:00", "15:30", "16:00", "16:30", "17:00", "17:30"]
+        }
+      }
+    },
+    {
+      "id": "ambos-libres",
+      "response": {
+        "timeMin": "2026-12-07T00:00:00-03:00", "timeMax": "2026-12-08T00:00:00-03:00",
+        "calendars": {
+          "cal-demo-01": { "status": "ok", "busy": [] },
+          "cal-demo-02": { "status": "ok", "busy": [] }
+        }
+      },
+      "expected": {
+        "status": "complete", "errorProfessionals": [],
+        "starts": {
+          "prof-01": ["15:00", "15:30", "16:00", "16:30", "17:00", "17:30"],
+          "prof-02": ["15:00", "15:30", "16:00", "16:30", "17:00", "17:30"]
+        }
+      }
+    },
+    {
+      "id": "error-nico",
+      "response": {
+        "timeMin": "2026-12-07T00:00:00-03:00", "timeMax": "2026-12-08T00:00:00-03:00",
+        "calendars": {
+          "cal-demo-01": { "status": "error", "code": "simulated_unavailable" },
+          "cal-demo-02": { "status": "ok", "busy": [] }
+        }
+      },
+      "expected": {
+        "status": "partial", "errorProfessionals": ["prof-01"],
+        "starts": { "prof-02": ["15:00", "15:30", "16:00", "16:30", "17:00", "17:30"] }
+      }
+    }
+  ]
+}

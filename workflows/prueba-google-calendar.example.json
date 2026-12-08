@@ -1,0 +1,173 @@
+{
+  "name": "H01 - Prueba Google Calendar (solo lectura)",
+  "nodes": [
+    {
+      "id": "manual",
+      "name": "Ejecutar consulta real",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "query",
+      "name": "Elegir consulta",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "{\n  \"query\": {\n    \"businessId\": \"barberia-demo\",\n    \"date\": \"2026-12-07\",\n    \"serviceId\": \"corte\",\n    \"professionalId\": null,\n    \"timeWindow\": {\n      \"start\": \"15:00\",\n      \"end\": \"18:00\"\n    }\n  }\n}",
+        "options": {}
+      }
+    },
+    {
+      "id": "prepare",
+      "name": "Preparar consulta real",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const availability = (function createAvailability() {\n  const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];\n  const minuteMs = 60000;\n  function check(condition, message) {\n    if (!condition) throw new Error(message);\n  }\n  function id(value) { return typeof value === 'string' && value.trim().length > 0; }\n  function dateValue(value) {\n    check(typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}$/.test(value), 'Fecha inválida');\n    const time = Date.parse(value + 'T00:00:00Z');\n    check(Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value, 'Fecha inválida');\n    return time;\n  }\n  function minute(value) {\n    check(typeof value === 'string' && /^(?:[01]\\d|2[0-3]):[0-5]\\d$/.test(value), 'Hora inválida (HH:mm)');\n    return Number(value.slice(0, 2)) * 60 + Number(value.slice(3));\n  }\n  function range(value) {\n    check(value && typeof value === 'object', 'Franja inválida');\n    const start = minute(value.start), end = minute(value.end);\n    check(end > start, 'La franja debe terminar después de comenzar, en el mismo día');\n    return { start, end };\n  }\n  function schedule(value) {\n    check(value && typeof value === 'object' && !Array.isArray(value), 'Falta jornada');\n    const out = {};\n    for (const [day, ranges] of Object.entries(value)) {\n      check(days.includes(day) && Array.isArray(ranges), 'Jornada inválida');\n      out[day] = ranges.map(range).sort((a, b) => a.start - b.start);\n      out[day].forEach((r, i, all) => check(i === 0 || all[i - 1].end <= r.start, 'Jornadas superpuestas'));\n    }\n    return out;\n  }\n  function unique(items, key) {\n    check(items.every(x => x && id(x[key])) && new Set(items.map(x => x[key])).size === items.length,\n      'Identificadores inválidos o repetidos: ' + key);\n  }\n  // Resolve wall-clock time with IANA rules. Refuse ambiguous/nonexistent local times.\n  function clock(timezone) {\n    let formatter;\n    try {\n      formatter = new Intl.DateTimeFormat('en-CA', {\n        timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',\n        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'\n      });\n    } catch { throw new Error('Zona horaria inválida'); }\n    function wall(ms) {\n      const p = Object.fromEntries(formatter.formatToParts(new Date(ms)).map(x => [x.type, x.value]));\n      return Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}Z`);\n    }\n    const cache = new Map();\n    function resolve(date, minutes) {\n      const target = dateValue(date) + minutes * minuteMs;\n      if (cache.has(target)) return cache.get(target);\n      const offsets = new Set([-36, -12, 0, 12, 36].map(hours => {\n        const sample = target + hours * 3600000;\n        return wall(sample) - sample;\n      }));\n      const matches = [...offsets].map(offset => target - offset).filter(ms => wall(ms) === target);\n      check(matches.length === 1, 'Hora local ambigua o inexistente; no se ofrece disponibilidad');\n      cache.set(target, matches[0]);\n      return matches[0];\n    }\n    function iso(ms) {\n      const local = wall(ms), offsetMinutes = Math.round((local - ms) / minuteMs);\n      const abs = Math.abs(offsetMinutes);\n      const offset = (offsetMinutes < 0 ? '-' : '+') + String(Math.floor(abs / 60)).padStart(2, '0') + ':' + String(abs % 60).padStart(2, '0');\n      return new Date(local).toISOString().slice(0, 19) + offset;\n    }\n    return { resolve, iso };\n  }\n  function timestamp(value) {\n    check(typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d{1,3})?(?:Z|[+-](?:0\\d|1[0-4]):[0-5]\\d)$/.test(value), 'Timestamp inválido o sin zona');\n    dateValue(value.slice(0, 10));\n    const ms = Date.parse(value);\n    check(Number.isFinite(ms), 'Timestamp inválido');\n    return ms;\n  }\n  function prepare(config, query) {\n    check(config && query && typeof query === 'object', 'Falta configuración o consulta');\n    check(id(config.id) && query.businessId === config.id, 'Negocio desconocido');\n    const day = days[new Date(dateValue(query.date)).getUTCDay()];\n    check(id(config.timezone), 'Falta zona horaria');\n    const tz = clock(config.timezone);\n    check(Number.isInteger(config.slotStepMinutes) && config.slotStepMinutes > 0 && config.slotStepMinutes <= 1440, 'Paso de candidatos inválido');\n    check(Array.isArray(config.services) && config.services.length > 0, 'Faltan servicios');\n    unique(config.services, 'id');\n    config.services.forEach(s => check(Number.isInteger(s.durationMinutes) && s.durationMinutes > 0 && s.durationMinutes <= 1440, 'Duración inválida'));\n    const service = config.services.find(s => s.id === query.serviceId);\n    check(service, 'Servicio desconocido');\n    check(Array.isArray(config.professionals) && config.professionals.length > 0, 'Faltan profesionales');\n    unique(config.professionals, 'id');\n    unique(config.professionals, 'calendarRef');\n    const opening = schedule(config.openingHours)[day] || [];\n    const requested = query.timeWindow == null ? { start: 0, end: 1440 } : range(query.timeWindow);\n    const professionals = config.professionals.map(p => {\n      check(Array.isArray(p.serviceIds) && p.serviceIds.every(s => config.services.some(v => v.id === s)), 'Servicios del profesional inválidos');\n      const working = schedule(p.workingHours)[day] || [];\n      return { ...p, working };\n    });\n    if (query.professionalId != null) {\n      check(id(query.professionalId) && professionals.some(p => p.id === query.professionalId && p.serviceIds.includes(service.id)), 'Profesional desconocido o no habilitado');\n    }\n    const selected = professionals.filter(p => p.serviceIds.includes(service.id) && (query.professionalId == null || p.id === query.professionalId));\n    const preparedProfessionals = selected.map(p => {\n      const windows = [];\n      for (const local of opening) for (const work of p.working) {\n        const start = Math.max(local.start, work.start, requested.start);\n        const end = Math.min(local.end, work.end, requested.end);\n        if (start < end) windows.push({ start, end, anchor: local.start });\n      }\n      return { id: p.id, name: p.name, calendarRef: p.calendarRef, windows };\n    });\n    return {\n      businessId: config.id, date: query.date, serviceId: service.id, timezone: config.timezone,\n      durationMinutes: service.durationMinutes, slotStepMinutes: config.slotStepMinutes,\n      timeMin: tz.iso(tz.resolve(query.date, 0)), timeMax: tz.iso(tz.resolve(query.date, 1440)),\n      professionals: preparedProfessionals\n    };\n  }\n  function normalize(prepared, response) {\n    let coverageOk = false;\n    try {\n      coverageOk = timestamp(response.timeMin) <= timestamp(prepared.timeMin) && timestamp(response.timeMax) >= timestamp(prepared.timeMax);\n    } catch { /* A missing/unverified response is never free. */ }\n    return prepared.professionals.map(p => {\n      const result = { professionalId: p.id, status: 'error', code: 'invalid_coverage', busy: [] };\n      if (!coverageOk) return result;\n      const calendar = response?.calendars?.[p.calendarRef];\n      if (!calendar) return { ...result, code: 'missing_calendar' };\n      if (calendar.status !== 'ok' || (calendar.errors != null && (!Array.isArray(calendar.errors) || calendar.errors.length > 0))) {\n        return { ...result, code: 'calendar_error' };\n      }\n      try {\n        check(Array.isArray(calendar.busy), 'Faltan bloques');\n        const busy = calendar.busy.map(b => {\n          const start = timestamp(b.start), end = timestamp(b.end);\n          check(start < end, 'Bloque inválido');\n          return { start, end };\n        });\n        return { professionalId: p.id, status: 'ok', busy };\n      } catch { return { ...result, code: 'invalid_busy' }; }\n    });\n  }\n  function calculate(prepared, calendars) {\n    const tz = clock(prepared.timezone), slots = [], errors = [];\n    for (const p of prepared.professionals) {\n      const calendar = calendars.find(c => c.professionalId === p.id);\n      if (!calendar || calendar.status !== 'ok') {\n        errors.push({ professionalId: p.id, code: calendar?.code || 'missing_calendar' });\n        continue;\n      }\n      const seen = new Set();\n      for (const w of p.windows) {\n        // Grid anchored at each business opening, independent of the query's start.\n        const first = w.anchor + Math.ceil((w.start - w.anchor) / prepared.slotStepMinutes) * prepared.slotStepMinutes;\n        for (let m = first; m + prepared.durationMinutes <= w.end; m += prepared.slotStepMinutes) {\n          const start = tz.resolve(prepared.date, m), end = start + prepared.durationMinutes * minuteMs;\n          const wallEnd = tz.resolve(prepared.date, m + prepared.durationMinutes);\n          check(end === wallEnd, 'Cambio de zona dentro del turno; disponibilidad no verificable');\n          if (!seen.has(start) && !calendar.busy.some(b => start < b.end && end > b.start)) {\n            slots.push({ professionalId: p.id, start: tz.iso(start), end: tz.iso(end) });\n            seen.add(start);\n          }\n        }\n      }\n    }\n    slots.sort((a, b) => Date.parse(a.start) - Date.parse(b.start) || a.professionalId.localeCompare(b.professionalId));\n    return {\n      businessId: prepared.businessId, date: prepared.date, serviceId: prepared.serviceId, timezone: prepared.timezone,\n      status: errors.length === 0 ? 'complete' : errors.length === prepared.professionals.length ? 'unverifiable' : 'partial',\n      slots, errors\n    };\n  }\n  function run(config, query, response) {\n    const prepared = prepare(config, query);\n    return calculate(prepared, normalize(prepared, response));\n  }\n  return { prepare, normalize, calculate, run };\n})();\nconst config = {\n  \"id\": \"barberia-demo\",\n  \"timezone\": \"America/Argentina/Cordoba\",\n  \"slotStepMinutes\": 30,\n  \"openingHours\": {\n    \"monday\": [\n      {\n        \"start\": \"15:00\",\n        \"end\": \"18:00\"\n      }\n    ]\n  },\n  \"services\": [\n    {\n      \"id\": \"corte\",\n      \"name\": \"Corte\",\n      \"durationMinutes\": 30\n    }\n  ],\n  \"professionals\": [\n    {\n      \"id\": \"prof-01\",\n      \"name\": \"Nico\",\n      \"calendarRef\": \"cal-demo-01\",\n      \"serviceIds\": [\n        \"corte\"\n      ],\n      \"workingHours\": {\n        \"monday\": [\n          {\n            \"start\": \"15:00\",\n            \"end\": \"18:00\"\n          }\n        ]\n      }\n    },\n    {\n      \"id\": \"prof-02\",\n      \"name\": \"Juan\",\n      \"calendarRef\": \"cal-demo-02\",\n      \"serviceIds\": [\n        \"corte\"\n      ],\n      \"workingHours\": {\n        \"monday\": [\n          {\n            \"start\": \"15:00\",\n            \"end\": \"18:00\"\n          }\n        ]\n      }\n    }\n  ]\n};\nif ($input.all().length !== 1) throw new Error('Esta prueba acepta una consulta por ejecución');\nconst query = $input.first().json.query;\nconst prepared = availability.prepare(config, query);\nif (!prepared.professionals.length) throw new Error('No hay profesionales habilitados para esta consulta');\nconst freeBusyRequest = { timeMin: prepared.timeMin, timeMax: prepared.timeMax, timeZone: prepared.timezone, items: prepared.professionals.map(p => ({ id: p.calendarRef })) };\nreturn [{ json: { query, prepared, freeBusyRequest } }];"
+      }
+    },
+    {
+      "id": "freebusy",
+      "name": "Consultar Google FreeBusy",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        720,
+        300
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "SELECT_GOOGLE_CREDENTIAL",
+          "name": "Google Calendar - seleccionar credencial"
+        }
+      },
+      "parameters": {
+        "method": "POST",
+        "url": "https://www.googleapis.com/calendar/v3/freeBusy",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleCalendarOAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.freeBusyRequest }}",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "adapt",
+      "name": "Adaptar respuesta de Google",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const adapt = function adaptGoogleFreeBusy(httpResponse, prepared) {\n  if (!httpResponse || httpResponse.statusCode !== 200) return null;\n  const body = httpResponse.body;\n  if (!body || body.kind !== 'calendar#freeBusy' || !body.calendars || typeof body.calendars !== 'object' || Array.isArray(body.calendars)) return null;\n  const calendars = {};\n  for (const professional of prepared.professionals) {\n    const entry = body.calendars[professional.calendarRef];\n    if (!entry) continue;\n    const hasErrors = entry.errors != null && (!Array.isArray(entry.errors) || entry.errors.length > 0);\n    calendars[professional.calendarRef] = hasErrors\n      ? { status: 'error' }\n      : { status: 'ok', busy: entry.busy };\n  }\n  return { timeMin: body.timeMin, timeMax: body.timeMax, calendars };\n};\nconst source = $('Preparar consulta real').first().json;\nconst httpResponse = $input.first().json;\nconst calendarResponse = adapt(httpResponse, source.prepared);\nconst transport = { statusCode: Number.isInteger(httpResponse.statusCode) ? httpResponse.statusCode : null, responseAccepted: calendarResponse !== null };\nreturn [{ json: { query: source.query, prepared: source.prepared, calendarResponse, transport } }];"
+      }
+    },
+    {
+      "id": "calculate",
+      "name": "Devolver disponibilidad real",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const availability = (function createAvailability() {\n  const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];\n  const minuteMs = 60000;\n  function check(condition, message) {\n    if (!condition) throw new Error(message);\n  }\n  function id(value) { return typeof value === 'string' && value.trim().length > 0; }\n  function dateValue(value) {\n    check(typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}$/.test(value), 'Fecha inválida');\n    const time = Date.parse(value + 'T00:00:00Z');\n    check(Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value, 'Fecha inválida');\n    return time;\n  }\n  function minute(value) {\n    check(typeof value === 'string' && /^(?:[01]\\d|2[0-3]):[0-5]\\d$/.test(value), 'Hora inválida (HH:mm)');\n    return Number(value.slice(0, 2)) * 60 + Number(value.slice(3));\n  }\n  function range(value) {\n    check(value && typeof value === 'object', 'Franja inválida');\n    const start = minute(value.start), end = minute(value.end);\n    check(end > start, 'La franja debe terminar después de comenzar, en el mismo día');\n    return { start, end };\n  }\n  function schedule(value) {\n    check(value && typeof value === 'object' && !Array.isArray(value), 'Falta jornada');\n    const out = {};\n    for (const [day, ranges] of Object.entries(value)) {\n      check(days.includes(day) && Array.isArray(ranges), 'Jornada inválida');\n      out[day] = ranges.map(range).sort((a, b) => a.start - b.start);\n      out[day].forEach((r, i, all) => check(i === 0 || all[i - 1].end <= r.start, 'Jornadas superpuestas'));\n    }\n    return out;\n  }\n  function unique(items, key) {\n    check(items.every(x => x && id(x[key])) && new Set(items.map(x => x[key])).size === items.length,\n      'Identificadores inválidos o repetidos: ' + key);\n  }\n  // Resolve wall-clock time with IANA rules. Refuse ambiguous/nonexistent local times.\n  function clock(timezone) {\n    let formatter;\n    try {\n      formatter = new Intl.DateTimeFormat('en-CA', {\n        timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',\n        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'\n      });\n    } catch { throw new Error('Zona horaria inválida'); }\n    function wall(ms) {\n      const p = Object.fromEntries(formatter.formatToParts(new Date(ms)).map(x => [x.type, x.value]));\n      return Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}Z`);\n    }\n    const cache = new Map();\n    function resolve(date, minutes) {\n      const target = dateValue(date) + minutes * minuteMs;\n      if (cache.has(target)) return cache.get(target);\n      const offsets = new Set([-36, -12, 0, 12, 36].map(hours => {\n        const sample = target + hours * 3600000;\n        return wall(sample) - sample;\n      }));\n      const matches = [...offsets].map(offset => target - offset).filter(ms => wall(ms) === target);\n      check(matches.length === 1, 'Hora local ambigua o inexistente; no se ofrece disponibilidad');\n      cache.set(target, matches[0]);\n      return matches[0];\n    }\n    function iso(ms) {\n      const local = wall(ms), offsetMinutes = Math.round((local - ms) / minuteMs);\n      const abs = Math.abs(offsetMinutes);\n      const offset = (offsetMinutes < 0 ? '-' : '+') + String(Math.floor(abs / 60)).padStart(2, '0') + ':' + String(abs % 60).padStart(2, '0');\n      return new Date(local).toISOString().slice(0, 19) + offset;\n    }\n    return { resolve, iso };\n  }\n  function timestamp(value) {\n    check(typeof value === 'string' && /^\\d{4}-\\d{2}-\\d{2}T(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d{1,3})?(?:Z|[+-](?:0\\d|1[0-4]):[0-5]\\d)$/.test(value), 'Timestamp inválido o sin zona');\n    dateValue(value.slice(0, 10));\n    const ms = Date.parse(value);\n    check(Number.isFinite(ms), 'Timestamp inválido');\n    return ms;\n  }\n  function prepare(config, query) {\n    check(config && query && typeof query === 'object', 'Falta configuración o consulta');\n    check(id(config.id) && query.businessId === config.id, 'Negocio desconocido');\n    const day = days[new Date(dateValue(query.date)).getUTCDay()];\n    check(id(config.timezone), 'Falta zona horaria');\n    const tz = clock(config.timezone);\n    check(Number.isInteger(config.slotStepMinutes) && config.slotStepMinutes > 0 && config.slotStepMinutes <= 1440, 'Paso de candidatos inválido');\n    check(Array.isArray(config.services) && config.services.length > 0, 'Faltan servicios');\n    unique(config.services, 'id');\n    config.services.forEach(s => check(Number.isInteger(s.durationMinutes) && s.durationMinutes > 0 && s.durationMinutes <= 1440, 'Duración inválida'));\n    const service = config.services.find(s => s.id === query.serviceId);\n    check(service, 'Servicio desconocido');\n    check(Array.isArray(config.professionals) && config.professionals.length > 0, 'Faltan profesionales');\n    unique(config.professionals, 'id');\n    unique(config.professionals, 'calendarRef');\n    const opening = schedule(config.openingHours)[day] || [];\n    const requested = query.timeWindow == null ? { start: 0, end: 1440 } : range(query.timeWindow);\n    const professionals = config.professionals.map(p => {\n      check(Array.isArray(p.serviceIds) && p.serviceIds.every(s => config.services.some(v => v.id === s)), 'Servicios del profesional inválidos');\n      const working = schedule(p.workingHours)[day] || [];\n      return { ...p, working };\n    });\n    if (query.professionalId != null) {\n      check(id(query.professionalId) && professionals.some(p => p.id === query.professionalId && p.serviceIds.includes(service.id)), 'Profesional desconocido o no habilitado');\n    }\n    const selected = professionals.filter(p => p.serviceIds.includes(service.id) && (query.professionalId == null || p.id === query.professionalId));\n    const preparedProfessionals = selected.map(p => {\n      const windows = [];\n      for (const local of opening) for (const work of p.working) {\n        const start = Math.max(local.start, work.start, requested.start);\n        const end = Math.min(local.end, work.end, requested.end);\n        if (start < end) windows.push({ start, end, anchor: local.start });\n      }\n      return { id: p.id, name: p.name, calendarRef: p.calendarRef, windows };\n    });\n    return {\n      businessId: config.id, date: query.date, serviceId: service.id, timezone: config.timezone,\n      durationMinutes: service.durationMinutes, slotStepMinutes: config.slotStepMinutes,\n      timeMin: tz.iso(tz.resolve(query.date, 0)), timeMax: tz.iso(tz.resolve(query.date, 1440)),\n      professionals: preparedProfessionals\n    };\n  }\n  function normalize(prepared, response) {\n    let coverageOk = false;\n    try {\n      coverageOk = timestamp(response.timeMin) <= timestamp(prepared.timeMin) && timestamp(response.timeMax) >= timestamp(prepared.timeMax);\n    } catch { /* A missing/unverified response is never free. */ }\n    return prepared.professionals.map(p => {\n      const result = { professionalId: p.id, status: 'error', code: 'invalid_coverage', busy: [] };\n      if (!coverageOk) return result;\n      const calendar = response?.calendars?.[p.calendarRef];\n      if (!calendar) return { ...result, code: 'missing_calendar' };\n      if (calendar.status !== 'ok' || (calendar.errors != null && (!Array.isArray(calendar.errors) || calendar.errors.length > 0))) {\n        return { ...result, code: 'calendar_error' };\n      }\n      try {\n        check(Array.isArray(calendar.busy), 'Faltan bloques');\n        const busy = calendar.busy.map(b => {\n          const start = timestamp(b.start), end = timestamp(b.end);\n          check(start < end, 'Bloque inválido');\n          return { start, end };\n        });\n        return { professionalId: p.id, status: 'ok', busy };\n      } catch { return { ...result, code: 'invalid_busy' }; }\n    });\n  }\n  function calculate(prepared, calendars) {\n    const tz = clock(prepared.timezone), slots = [], errors = [];\n    for (const p of prepared.professionals) {\n      const calendar = calendars.find(c => c.professionalId === p.id);\n      if (!calendar || calendar.status !== 'ok') {\n        errors.push({ professionalId: p.id, code: calendar?.code || 'missing_calendar' });\n        continue;\n      }\n      const seen = new Set();\n      for (const w of p.windows) {\n        // Grid anchored at each business opening, independent of the query's start.\n        const first = w.anchor + Math.ceil((w.start - w.anchor) / prepared.slotStepMinutes) * prepared.slotStepMinutes;\n        for (let m = first; m + prepared.durationMinutes <= w.end; m += prepared.slotStepMinutes) {\n          const start = tz.resolve(prepared.date, m), end = start + prepared.durationMinutes * minuteMs;\n          const wallEnd = tz.resolve(prepared.date, m + prepared.durationMinutes);\n          check(end === wallEnd, 'Cambio de zona dentro del turno; disponibilidad no verificable');\n          if (!seen.has(start) && !calendar.busy.some(b => start < b.end && end > b.start)) {\n            slots.push({ professionalId: p.id, start: tz.iso(start), end: tz.iso(end) });\n            seen.add(start);\n          }\n        }\n      }\n    }\n    slots.sort((a, b) => Date.parse(a.start) - Date.parse(b.start) || a.professionalId.localeCompare(b.professionalId));\n    return {\n      businessId: prepared.businessId, date: prepared.date, serviceId: prepared.serviceId, timezone: prepared.timezone,\n      status: errors.length === 0 ? 'complete' : errors.length === prepared.professionals.length ? 'unverifiable' : 'partial',\n      slots, errors\n    };\n  }\n  function run(config, query, response) {\n    const prepared = prepare(config, query);\n    return calculate(prepared, normalize(prepared, response));\n  }\n  return { prepare, normalize, calculate, run };\n})();\nconst data = $input.first().json;\nconst calendars = availability.normalize(data.prepared, data.calendarResponse);\nconst result = availability.calculate(data.prepared, calendars);\nreturn [{ json: { source: 'google-freebusy', query: data.query, transport: data.transport, result } }];"
+      }
+    }
+  ],
+  "connections": {
+    "Ejecutar consulta real": {
+      "main": [
+        [
+          {
+            "node": "Elegir consulta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Elegir consulta": {
+      "main": [
+        [
+          {
+            "node": "Preparar consulta real",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparar consulta real": {
+      "main": [
+        [
+          {
+            "node": "Consultar Google FreeBusy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Consultar Google FreeBusy": {
+      "main": [
+        [
+          {
+            "node": "Adaptar respuesta de Google",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Adaptar respuesta de Google": {
+      "main": [
+        [
+          {
+            "node": "Devolver disponibilidad real",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Argentina/Cordoba",
+    "saveManualExecutions": true,
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  }
+}

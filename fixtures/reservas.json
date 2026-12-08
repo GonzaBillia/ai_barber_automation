@@ -1,0 +1,22 @@
+{
+  "now": "2026-12-07T14:00:00-03:00",
+  "minimumNoticeMinutes": 30,
+  "request": {
+    "requestId": "solicitud-demo-01", "businessId": "barberia-demo", "date": "2026-12-07",
+    "serviceId": "corte", "professionalId": "prof-01", "start": "2026-12-07T16:00:00-03:00"
+  },
+  "scenarios": [
+    { "id": "reserva", "mode": "single", "expected": ["confirmed"], "events": 1, "writes": 1 },
+    { "id": "reintento", "mode": "repeat", "expected": ["confirmed", "confirmed"], "events": 1, "writes": 1 },
+    { "id": "duplicados-simultaneos", "mode": "duplicate", "expected": ["confirmed", "confirmed"], "events": 1, "writes": 1 },
+    { "id": "competencia", "mode": "concurrent", "expected": ["confirmed", "unavailable"], "events": 1, "writes": 1 },
+    { "id": "otro-profesional", "mode": "professionals", "expected": ["confirmed", "confirmed"], "events": 2, "writes": 2 },
+    { "id": "horario-ocupado", "mode": "single", "busy": true, "expected": ["unavailable"], "events": 0, "writes": 0 },
+    { "id": "calendario-fallido", "mode": "single", "faults": { "readError": true }, "expected": ["unverifiable"], "events": 0, "writes": 0 },
+    { "id": "creacion-rechazada", "mode": "repeat", "faults": { "create": "reject" }, "expected": ["rejected", "rejected"], "events": 0, "writes": 1 },
+    { "id": "timeout-con-evento", "mode": "repeat", "faults": { "create": "timeout-after" }, "expected": ["confirmed", "confirmed"], "events": 1, "writes": 1 },
+    { "id": "timeout-sin-resolver", "mode": "pending", "faults": { "create": "timeout-before" }, "expected": ["pending", "pending", "pending"], "events": 0, "writes": 1 },
+    { "id": "recuperar-confirmacion", "mode": "recover", "faults": { "create": "timeout-after", "findError": true }, "expected": ["pending", "confirmed"], "events": 1, "writes": 1 },
+    { "id": "recepcion-ocupa", "mode": "single", "race": true, "expected": ["rejected"], "events": 0, "writes": 1 }
+  ]
+}

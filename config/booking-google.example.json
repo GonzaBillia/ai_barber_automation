@@ -1,0 +1,10 @@
+{
+  "postgresCredential": { "id": "SELECT_POSTGRES_CREDENTIAL", "name": "H03 - Operaciones de reservas" },
+  "request": {
+    "requestId": "h03-prueba-20261214-01", "businessId": "barberia-demo", "date": "2026-12-14",
+    "serviceId": "corte", "professionalId": "prof-01", "start": "2026-12-14T15:00:00-03:00"
+  },
+  "minimumNoticeMinutes": 30,
+  "allowTestWrite": false,
+  "exclusiveTestWindow": false
+}
